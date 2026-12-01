@@ -31,7 +31,7 @@ permissions:
 jobs:
   resolve-tag:
     name: Resolve Release Tag
-    runs-on: macos-latest
+    runs-on: windows-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
@@ -40,34 +40,29 @@ jobs:
     steps:
       - name: Validate and resolve tag metadata
         id: meta
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-            DRAFT="${{ inputs.draft }}"
-            PRERELEASE="${{ inputs.prerelease }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-            DRAFT="false"
-            if [[ "$TAG" == *"-"* ]]; then
-              PRERELEASE="true"
-            else
-              PRERELEASE="false"
-            fi
-          fi
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}".Trim()
+            $draft = "${{ inputs.draft }}".ToLowerInvariant()
+            $prerelease = "${{ inputs.prerelease }}".ToLowerInvariant()
+          } else {
+            $tag = $env:GITHUB_REF_NAME.Trim()
+            $draft = "false"
+            $prerelease = if ($tag.Contains("-")) { "true" } else { "false" }
+          }
 
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "Error: Release tag '$TAG' must match SemVer starting with 'v' (e.g. v0.1.0)" >&2
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+            Write-Error "Release tag '$tag' must match SemVer starting with 'v' (e.g. v0.1.0)"
             exit 1
-          fi
+          }
 
-          VERSION="${TAG#v}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "Resolved GitHub release: tag=$TAG version=$VERSION draft=$DRAFT prerelease=$PRERELEASE"
+          $version = $tag.Substring(1)
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "draft=$draft" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved GitHub release: tag=$tag version=$version draft=$draft prerelease=$prerelease"
 
   build:
     name: Build ${{ matrix.label }}
@@ -85,14 +80,14 @@ jobs:
             native_test: true
           - id: macos-arm64
             label: macOS (Apple Silicon arm64)
-            os: macos-latest
+            os: macos-15
             rust_target: aarch64-apple-darwin
             engine_name: canopy-engine
             dist_cmd: npm run dist:mac:arm64
             native_test: true
           - id: macos-x64
             label: macOS (Intel x64)
-            os: macos-latest
+            os: macos-15
             rust_target: x86_64-apple-darwin
             engine_name: canopy-engine
             dist_cmd: npm run dist:mac:x64
@@ -102,10 +97,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -175,7 +170,7 @@ jobs:
           ls -lh release-upload/
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.id }}
           path: release-upload/*
@@ -184,53 +179,56 @@ jobs:
   publish-github-release:
     name: Publish GitHub Release (Win & macOS)
     needs: [resolve-tag, build]
-    runs-on: macos-latest
+    runs-on: windows-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download Windows & macOS release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist-release
           merge-multiple: true
 
       - name: Generate SHA-256 checksums
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          cd dist-release
-          shasum -a 256 -- * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          $files = Get-ChildItem -Path "dist-release" -File | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path "dist-release").Path "SHA256SUMS.txt"), $lines, $utf8NoBom)
+          Get-Content "dist-release\SHA256SUMS.txt"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          TAG="${{ needs.resolve-tag.outputs.tag }}"
-          DRAFT="${{ needs.resolve-tag.outputs.draft }}"
-          PRERELEASE="${{ needs.resolve-tag.outputs.prerelease }}"
+          $tag = "${{ needs.resolve-tag.outputs.tag }}"
+          $draft = "${{ needs.resolve-tag.outputs.draft }}"
+          $prerelease = "${{ needs.resolve-tag.outputs.prerelease }}"
+          $assets = (Get-ChildItem -Path "dist-release" -File | ForEach-Object { $_.FullName })
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Updating existing GitHub release $TAG..."
-            gh release upload "$TAG" dist-release/* --clobber
-          else
-            ARGS=(
-              "$TAG"
-              dist-release/*
-              --title "Canopy Audio $TAG"
-              --generate-notes
-              --target "${{ github.sha }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Updating existing GitHub release $tag..."
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $argsList = @(
+              "release", "create", $tag
+            ) + $assets + @(
+              "--title", "Canopy Audio $tag",
+              "--generate-notes",
+              "--target", "${{ github.sha }}"
             )
-            if [ "$DRAFT" = "true" ]; then
-              ARGS+=(--draft)
-            fi
-            if [ "$PRERELEASE" = "true" ]; then
-              ARGS+=(--prerelease)
-            fi
-            echo "Creating GitHub release $TAG..."
-            gh release create "${ARGS[@]}"
-          fi
+            if ($draft -eq "true") { $argsList += "--draft" }
+            if ($prerelease -eq "true") { $argsList += "--prerelease" }
+            Write-Host "Creating GitHub release $tag..."
+            & gh @argsList
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

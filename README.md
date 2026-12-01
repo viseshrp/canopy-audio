@@ -65,7 +65,7 @@ npm run dist:mac:x64
 
 This repository uses GitHub Actions exclusively for **Windows and macOS** (no Linux or other OS jobs):
 
-- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs on every push/PR to `main` across `windows-latest` and `macos-latest` — executes TypeScript checks, Vite production builds, Rust workspace tests, native `canopy-engine` startup smoke tests (plus `x86_64-apple-darwin` cross-build verification), and Electron packaging dry-runs.
+- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs on every push to `main` across `windows-latest` and `macos-15` — executes TypeScript checks, Vite production builds, Rust workspace tests, native `canopy-engine` startup smoke tests (plus `x86_64-apple-darwin` cross-build verification), and Electron packaging dry-runs.
 - **GitHub-Only Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** Builds Windows (`x64` NSIS `.exe` + portable `.zip`) and macOS (`arm64` & `x64` `.dmg` + `.zip`) plus `SHA256SUMS.txt` and publishes exclusively to **GitHub Releases**.
   - Trigger automatically by pushing a tag (`git tag v0.1.0 && git push origin v0.1.0`), or
   - Trigger manually from **Actions → Release (Windows & macOS) → Run workflow** with a version tag (e.g., `v0.1.0`).

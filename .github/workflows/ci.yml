@@ -3,8 +3,6 @@ name: CI (Windows & macOS)
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -28,7 +26,7 @@ jobs:
             engine_bin: target/release/canopy-engine.exe
             pack_cmd: npm run pack:win
           - name: macOS (arm64 + x64 engine check)
-            os: macos-latest
+            os: macos-15
             rust_target: aarch64-apple-darwin
             extra_rust_target: x86_64-apple-darwin
             engine_bin: target/release/canopy-engine
@@ -38,10 +36,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm

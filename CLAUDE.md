@@ -11,5 +11,7 @@
 5. **Platform Transports**:
    - Windows Bluetooth RFCOMM uses `AF_BTH` / `BTHPROTO_RFCOMM` with `#[repr(C, packed)]` 30-byte `SockAddrBth` (never default C alignment).
    - macOS uses `IOBluetooth.framework` (Bluetooth Classic RFCOMM, never CoreBluetooth) with an active `CFRunLoop` and Swift target triples matching `CARGO_CFG_TARGET_ARCH`.
-6. **Verification**:
+6. **Git Workflow**:
+   - No pull requests — always commit and push directly to `main`.
+7. **Verification**:
    - Always run `cargo test --workspace --locked`, `npm run typecheck`, and `npm run build` before committing.
