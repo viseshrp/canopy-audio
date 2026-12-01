@@ -11,7 +11,7 @@ use mdr_core::{
     EqBands, EqPresetId, LocalEqProfile, MdrSession, NcAsmMode, PlaybackOperation,
     SpeakToChatConfig,
 };
-use os_bridge::BleWatcherHandle;
+use os_bridge::{BleWatcherHandle, OsMediaPollResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -43,6 +43,119 @@ struct RpcResponse {
 struct RpcEvent {
     event: &'static str,
     payload: Value,
+}
+
+fn local_computer_name_lower() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn remote_multipoint_device_is_playing(snap: &DeviceSnapshot) -> bool {
+    let Some(ref mp) = snap.multipoint else {
+        return false;
+    };
+    if !mp.enabled || mp.devices.len() < 2 {
+        return false;
+    }
+    let local_name = local_computer_name_lower();
+    mp.devices.iter().any(|dev| {
+        if !dev.connected || !dev.active_playback {
+            return false;
+        }
+        let dev_name = dev.name.trim().to_lowercase();
+        match local_name.as_deref() {
+            Some(local) if !dev_name.is_empty() => !dev_name.contains(local) && !local.contains(&dev_name),
+            _ => false,
+        }
+    })
+}
+
+/// Synchronize live Windows SMTC + WASAPI local audio truth onto the connected MDR session.
+/// Returns `true` when OS-level detection owns playback state (blocking stale Windows AVRCP
+/// `0xA3`/`0xA7` echoes such as remote Spotify Connect from hijacking Now Playing), or `false`
+/// when MDR headset AVRCP should take over (macOS, no desktop media sessions, or Multipoint phone).
+async fn sync_os_media_to_session(sess: &MdrSession) -> bool {
+    let snap = sess.snapshot().await;
+    let hint = snap
+        .identity
+        .as_ref()
+        .map(|i| i.model_name.clone())
+        .filter(|s| !s.is_empty());
+
+    let polled = tokio::task::spawn_blocking(move || {
+        os_bridge::poll_os_media_metadata(hint.as_deref())
+    })
+    .await
+    .unwrap_or(OsMediaPollResult::None);
+
+    let remote_mp_playing = remote_multipoint_device_is_playing(&snap);
+
+    match polled {
+        OsMediaPollResult::Local(meta) => {
+            if meta.is_playing || !remote_mp_playing {
+                sess.set_os_media_authoritative(true);
+                let needs_update = match snap.playback.as_ref() {
+                    Some(pb) => {
+                        pb.track_title != meta.track_title
+                            || pb.artist != meta.artist
+                            || pb.album != meta.album
+                            || pb.player_name != meta.player_name
+                            || pb.is_playing != Some(meta.is_playing)
+                    }
+                    None => true,
+                };
+                if needs_update {
+                    sess.update_external_telemetry(|s| {
+                        let pb = s.playback.get_or_insert_with(mdr_core::PlaybackState::default);
+                        pb.track_title = meta.track_title;
+                        pb.artist = meta.artist;
+                        pb.album = meta.album;
+                        pb.player_name = meta.player_name;
+                        pb.is_playing = Some(meta.is_playing);
+                    })
+                    .await;
+                }
+                true
+            } else {
+                sess.set_os_media_authoritative(false);
+                false
+            }
+        }
+        OsMediaPollResult::RemoteOnlySuppressed => {
+            if remote_mp_playing {
+                sess.set_os_media_authoritative(false);
+                false
+            } else {
+                sess.set_os_media_authoritative(true);
+                let needs_clear = snap.playback.as_ref().is_some_and(|pb| {
+                    !pb.track_title.is_empty()
+                        || !pb.artist.is_empty()
+                        || !pb.album.is_empty()
+                        || !pb.player_name.is_empty()
+                        || pb.is_playing == Some(true)
+                });
+                if needs_clear {
+                    sess.update_external_telemetry(|s| {
+                        let pb = s.playback.get_or_insert_with(mdr_core::PlaybackState::default);
+                        pb.track_title.clear();
+                        pb.artist.clear();
+                        pb.album.clear();
+                        pb.player_name.clear();
+                        pb.is_playing = Some(false);
+                    })
+                    .await;
+                }
+                true
+            }
+        }
+        OsMediaPollResult::None => {
+            sess.set_os_media_authoritative(false);
+            false
+        }
+    }
 }
 
 struct EngineState {
@@ -183,19 +296,9 @@ impl EngineState {
             }
         };
 
-        // Immediately overlay live Windows SMTC media metadata if an OS media session is active
-        if let Ok(Some(meta)) = tokio::task::spawn_blocking(os_bridge::poll_os_media_metadata).await
-        {
-            session
-                .update_external_telemetry(|s| {
-                    let pb = s.playback.get_or_insert_with(mdr_core::PlaybackState::default);
-                    pb.track_title = meta.track_title.clone();
-                    pb.artist = meta.artist.clone();
-                    pb.album = meta.album.clone();
-                    pb.player_name = meta.player_name.clone();
-                    pb.is_playing = Some(meta.is_playing);
-                })
-                .await;
+        // Immediately reconcile live Windows SMTC + WASAPI local media metadata so stale
+        // headset AVRCP (e.g. Windows AVRCP mirroring remote Spotify Connect) never flashes.
+        if sync_os_media_to_session(&session).await {
             hydrated = session.snapshot().await;
         }
 
@@ -290,7 +393,10 @@ impl EngineState {
             }
             "refreshAll" => {
                 let sess = self.active_session().await?;
-                let snap = sess.hydrate().await.map_err(|e| e.to_string())?;
+                let mut snap = sess.hydrate().await.map_err(|e| e.to_string())?;
+                if sync_os_media_to_session(&sess).await {
+                    snap = sess.snapshot().await;
+                }
                 self.emit_snapshot(&snap).await;
                 serde_json::to_value(snap).map_err(|e| e.to_string())
             }
@@ -572,27 +678,37 @@ impl EngineState {
                 )
                 .map_err(|e| e.to_string())?;
                 let sess = self.active_session().await?;
-                sess.send_playback_control(op)
+                let snap = sess.snapshot().await;
+                let hint = snap
+                    .identity
+                    .as_ref()
+                    .map(|i| i.model_name.clone())
+                    .filter(|s| !s.is_empty());
+
+                // Route directly to the winning local Windows SMTC player when a local desktop
+                // session owns playback (preventing Windows AVRCP from forwarding controls to
+                // remote Spotify Connect). Fall back to MDR 0xA4 on macOS or Multipoint phone.
+                let handled_by_os = if !remote_multipoint_device_is_playing(&snap) {
+                    tokio::task::spawn_blocking(move || {
+                        os_bridge::send_os_media_control(op, hint.as_deref())
+                    })
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+
+                if !handled_by_os {
+                    sess.send_playback_control(op)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+
                 // Refresh live SMTC metadata (or MDR fallback) shortly after track skip / play-pause
                 tokio::spawn(async move {
                     for delay_ms in [300u64, 900u64] {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        if let Ok(Some(meta)) =
-                            tokio::task::spawn_blocking(os_bridge::poll_os_media_metadata).await
-                        {
-                            sess.update_external_telemetry(|s| {
-                                let pb =
-                                    s.playback.get_or_insert_with(mdr_core::PlaybackState::default);
-                                pb.track_title = meta.track_title;
-                                pb.artist = meta.artist;
-                                pb.album = meta.album;
-                                pb.player_name = meta.player_name;
-                                pb.is_playing = Some(meta.is_playing);
-                            })
-                            .await;
-                        } else {
+                        if !sync_os_media_to_session(&sess).await {
                             sess.refresh_playback_metadata().await;
                         }
                     }
@@ -731,44 +847,22 @@ impl EngineState {
         //      (e.g. macOS or Multipoint phone playback).
         let st_meta = Arc::clone(self);
         tokio::spawn(async move {
-            let mut last_smtc: Option<os_bridge::OsMediaMetadata> = None;
             let mut tick: u32 = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(900)).await;
                 tick = tick.wrapping_add(1);
 
                 let Some(sess) = st_meta.session.read().await.clone() else {
-                    last_smtc = None;
                     continue;
                 };
                 if sess.snapshot().await.connection_state != ConnectionState::Ready {
                     continue;
                 }
 
-                let smtc = tokio::task::spawn_blocking(os_bridge::poll_os_media_metadata)
-                    .await
-                    .ok()
-                    .flatten();
-
-                if let Some(meta) = smtc {
-                    if last_smtc.as_ref() != Some(&meta) {
-                        last_smtc = Some(meta.clone());
-                        sess.update_external_telemetry(|s| {
-                            let pb = s.playback.get_or_insert_with(mdr_core::PlaybackState::default);
-                            pb.track_title = meta.track_title;
-                            pb.artist = meta.artist;
-                            pb.album = meta.album;
-                            pb.player_name = meta.player_name;
-                            pb.is_playing = Some(meta.is_playing);
-                        })
-                        .await;
-                    }
-                } else {
-                    last_smtc = None;
-                    // Fallback to MDR AVRCP polling every ~2.7s when no desktop SMTC session exists
-                    if tick % 3 == 0 {
-                        sess.refresh_playback_metadata().await;
-                    }
+                let handled = sync_os_media_to_session(&sess).await;
+                if !handled && tick % 3 == 0 {
+                    // Fallback to MDR AVRCP polling every ~2.7s when no local desktop SMTC owns playback
+                    sess.refresh_playback_metadata().await;
                 }
             }
         });

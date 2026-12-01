@@ -62,6 +62,7 @@ struct SessionInner {
     close_fn: Option<Arc<dyn Fn() + Send + Sync>>,
     shutdown: Notify,
     suppress_broadcast: AtomicBool,
+    os_media_authoritative: AtomicBool,
     auto_accept_alert_until_ms: AtomicU64,
     tx_lock: Mutex<()>,
     tx_seq: Mutex<u8>,
@@ -103,6 +104,7 @@ impl MdrSession {
             close_fn: endpoint.close_fn,
             shutdown: Notify::new(),
             suppress_broadcast: AtomicBool::new(false),
+            os_media_authoritative: AtomicBool::new(false),
             auto_accept_alert_until_ms: AtomicU64::new(0),
             tx_lock: Mutex::new(()),
             tx_seq: Mutex::new(0),
@@ -137,6 +139,15 @@ impl MdrSession {
 
     pub async fn recent_diagnostics(&self) -> Vec<ProtocolDiagnosticEntry> {
         self.inner.diag_ring.lock().await.iter().cloned().collect()
+    }
+
+    /// When `true`, OS-verified media metadata (Windows SMTC + WASAPI) owns track/artist/play-state,
+    /// so stale headset AVRCP `0xA3`/`0xA7` frames (e.g. Windows AVRCP echoing remote Spotify Connect)
+    /// are ignored instead of hijacking `snapshot.playback`.
+    pub fn set_os_media_authoritative(&self, authoritative: bool) {
+        self.inner
+            .os_media_authoritative
+            .store(authoritative, Ordering::Relaxed);
     }
 
     pub async fn update_external_telemetry<F>(&self, updater: F)
@@ -412,40 +423,48 @@ impl MdrSession {
                         true
                     }
                     Table1Event::PlaybackStatus { is_playing } => {
-                        let pb = snap.playback.get_or_insert_with(PlaybackState::default);
-                        let changed = pb.is_playing != Some(is_playing);
-                        pb.is_playing = Some(is_playing);
-                        changed
+                        if inner.os_media_authoritative.load(Ordering::Relaxed) {
+                            false
+                        } else {
+                            let pb = snap.playback.get_or_insert_with(PlaybackState::default);
+                            let changed = pb.is_playing != Some(is_playing);
+                            pb.is_playing = Some(is_playing);
+                            changed
+                        }
                     }
                     Table1Event::PlaybackMetadata { detail_type, text } => {
-                        let pb = snap.playback.get_or_insert_with(PlaybackState::default);
-                        match detail_type {
-                            0x00 => {
-                                let changed = pb.track_title != text;
-                                pb.track_title = text;
-                                changed
+                        if inner.os_media_authoritative.load(Ordering::Relaxed) {
+                            false
+                        } else {
+                            let pb = snap.playback.get_or_insert_with(PlaybackState::default);
+                            match detail_type {
+                                0x00 => {
+                                    let changed = pb.track_title != text;
+                                    pb.track_title = text;
+                                    changed
+                                }
+                                0x01 => {
+                                    let changed = pb.album != text;
+                                    pb.album = text;
+                                    changed
+                                }
+                                0x02 => {
+                                    let changed = pb.artist != text;
+                                    pb.artist = text;
+                                    changed
+                                }
+                                0x03 => {
+                                    let changed = pb.genre != text;
+                                    pb.genre = text;
+                                    changed
+                                }
+                                0x10 => {
+                                    let changed = pb.player_name != text;
+                                    pb.player_name = text;
+                                    changed
+                                }
+                                _ => false,
                             }
-                            0x01 => {
-                                let changed = pb.album != text;
-                                pb.album = text;
-                                changed
-                            }
-                            0x02 => {
-                                let changed = pb.artist != text;
-                                pb.artist = text;
-                                changed
-                            }
-                            0x03 => {
-                                let changed = pb.genre != text;
-                                pb.genre = text;
-                                changed
-                            }
-                            0x10 => {
-                                let changed = pb.player_name != text;
-                                pb.player_name = text;
-                                changed
-                            }
-                            _ => false,
                         }
                     }
                     Table1Event::PlaybackVolume { step } => {

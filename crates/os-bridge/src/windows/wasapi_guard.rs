@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use mdr_core::{ActiveAudioProfile, ActiveCaptureProcess, AudioProfileGuardState};
 use tracing::debug;
@@ -105,32 +106,73 @@ fn matches_headset(endpoint_name: &str, hint: Option<&str>) -> bool {
     lower.contains("wh-1000") || lower.contains("headset") || lower.contains("hands-free")
 }
 
-/// Return `(audible_processes, active_processes)` (lowercased executable names like `"chrome.exe"`)
-/// currently rendering audio on active Windows WASAPI output endpoints.
-/// Used by SMTC to prefer media players actually outputting sound on this PC over remote-only
-/// sessions such as Spotify Connect playing on another device.
-pub fn active_render_audio_processes() -> (HashSet<String>, HashSet<String>) {
-    let mut audible = HashSet::new();
-    let mut active = HashSet::new();
+/// Live Windows WASAPI render audio telemetry across all active output endpoints.
+#[derive(Debug, Default, Clone)]
+pub struct RenderAudioSnapshot {
+    /// Processes actively outputting audible sound (peak > 0.0001, or within sticky 6s hold
+    /// while still `AudioSessionStateActive`) on the connected headset endpoint.
+    pub headset_audible: HashSet<String>,
+    /// Processes actively outputting audible sound on any local render endpoint.
+    pub any_audible: HashSet<String>,
+    /// Processes with `AudioSessionStateActive` on the connected headset endpoint.
+    pub headset_active: HashSet<String>,
+    /// Processes with `AudioSessionStateActive` on any local render endpoint.
+    pub any_active: HashSet<String>,
+    /// Peak meter reading (`0.0..=1.0`) per lowercased process name across active render sessions.
+    pub peaks: HashMap<String, f32>,
+    /// Processes that have any (even `Inactive`) WASAPI render session on this PC.
+    pub known_local: HashSet<String>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct AudibleTimestamps {
+    any_at: Option<Instant>,
+    headset_at: Option<Instant>,
+}
+
+const STICKY_AUDIBLE_WINDOW: Duration = Duration::from_secs(6);
+const AUDIBLE_PRUNE_WINDOW: Duration = Duration::from_secs(30);
+const AUDIBLE_PEAK_THRESHOLD: f32 = 0.0001;
+
+fn recent_audible_cache() -> &'static Mutex<HashMap<String, AudibleTimestamps>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, AudibleTimestamps>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Inspect active Windows WASAPI output endpoints to determine which local processes are
+/// actually rendering audio right now (and specifically on the connected headset endpoint).
+/// Used by SMTC to ensure locally audible players (e.g. YouTube Music in Chrome) always beat
+/// remote-only sessions (e.g. Spotify Connect playing on another device).
+pub fn poll_render_audio_snapshot(
+    headset_hint: Option<&str>,
+    multi_sample: bool,
+) -> RenderAudioSnapshot {
+    let mut snap = RenderAudioSnapshot::default();
     let Some(_com) = ComGuard::enter() else {
-        return (audible, active);
+        return snap;
     };
+
+    let mut resample_queue: Vec<(IAudioMeterInformation, String, bool)> = Vec::new();
 
     unsafe {
         let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
-            return (audible, active);
+            return snap;
         };
 
         let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
-            return (audible, active);
+            return snap;
         };
         let count = collection.GetCount().unwrap_or(0);
         for i in 0..count {
             let Ok(dev) = collection.Item(i) else {
                 continue;
             };
+            let is_headset = friendly_name(&dev)
+                .map(|n| matches_headset(&n, headset_hint))
+                .unwrap_or(false);
+
             let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
                 continue;
             };
@@ -142,9 +184,6 @@ pub fn active_render_audio_processes() -> (HashSet<String>, HashSet<String>) {
                 let Ok(ctl) = session_enum.GetSession(j) else {
                     continue;
                 };
-                if ctl.GetState().ok() != Some(AudioSessionStateActive) {
-                    continue;
-                }
                 let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
                     continue;
                 };
@@ -153,23 +192,101 @@ pub fn active_render_audio_processes() -> (HashSet<String>, HashSet<String>) {
                     continue;
                 }
                 let proc_lower = process_name_for_pid(pid).to_lowercase();
-                if proc_lower.is_empty() {
+                if proc_lower.is_empty() || proc_lower == "canopy audio.exe" {
                     continue;
                 }
-                active.insert(proc_lower.clone());
+                snap.known_local.insert(proc_lower.clone());
+
+                if ctl.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                snap.any_active.insert(proc_lower.clone());
+                if is_headset {
+                    snap.headset_active.insert(proc_lower.clone());
+                }
 
                 if let Ok(meter) = ctl.cast::<IAudioMeterInformation>() {
-                    if let Ok(peak) = meter.GetPeakValue() {
-                        if peak > 0.0001 {
-                            audible.insert(proc_lower);
+                    let peak = meter.GetPeakValue().unwrap_or(0.0);
+                    let entry = snap.peaks.entry(proc_lower.clone()).or_insert(0.0);
+                    if peak > *entry {
+                        *entry = peak;
+                    }
+                    if peak > AUDIBLE_PEAK_THRESHOLD {
+                        snap.any_audible.insert(proc_lower.clone());
+                        if is_headset {
+                            snap.headset_audible.insert(proc_lower);
                         }
+                    } else if multi_sample {
+                        resample_queue.push((meter, proc_lower, is_headset));
+                    }
+                }
+            }
+        }
+
+        // Brief second peak sample when multiple sessions compete, avoiding single-buffer zero dips
+        if multi_sample && !resample_queue.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+            for (meter, proc_lower, is_headset) in resample_queue {
+                let peak = meter.GetPeakValue().unwrap_or(0.0);
+                let entry = snap.peaks.entry(proc_lower.clone()).or_insert(0.0);
+                if peak > *entry {
+                    *entry = peak;
+                }
+                if peak > AUDIBLE_PEAK_THRESHOLD {
+                    snap.any_audible.insert(proc_lower.clone());
+                    if is_headset {
+                        snap.headset_audible.insert(proc_lower);
                     }
                 }
             }
         }
     }
 
-    (audible, active)
+    // Apply sticky audibility hold ONLY for processes whose WASAPI session is still Active.
+    // This prevents brief spoken-word pauses (podcasts) or quiet song intros from flickering,
+    // while pausing a player immediately transitions it to Inactive and drops it right away.
+    let now = Instant::now();
+    if let Ok(mut cache) = recent_audible_cache().lock() {
+        for p in &snap.any_audible {
+            let rec = cache.entry(p.clone()).or_default();
+            rec.any_at = Some(now);
+            if snap.headset_audible.contains(p) {
+                rec.headset_at = Some(now);
+            }
+        }
+        for p in &snap.any_active {
+            if let Some(rec) = cache.get(p) {
+                if rec
+                    .any_at
+                    .map(|t| now.saturating_duration_since(t) <= STICKY_AUDIBLE_WINDOW)
+                    .unwrap_or(false)
+                {
+                    snap.any_audible.insert(p.clone());
+                }
+                if snap.headset_active.contains(p)
+                    && rec
+                        .headset_at
+                        .map(|t| now.saturating_duration_since(t) <= STICKY_AUDIBLE_WINDOW)
+                        .unwrap_or(false)
+                {
+                    snap.headset_audible.insert(p.clone());
+                }
+            }
+        }
+        cache.retain(|_, rec| {
+            let fresh_any = rec
+                .any_at
+                .map(|t| now.saturating_duration_since(t) <= AUDIBLE_PRUNE_WINDOW)
+                .unwrap_or(false);
+            let fresh_hs = rec
+                .headset_at
+                .map(|t| now.saturating_duration_since(t) <= AUDIBLE_PRUNE_WINDOW)
+                .unwrap_or(false);
+            fresh_any || fresh_hs
+        });
+    }
+
+    snap
 }
 
 /// Inspect live Windows WASAPI render & capture endpoints for A2DP stereo vs HFP mono degradation.
@@ -429,4 +546,15 @@ fn resolve_stereo_endpoint_volume(device_name_hint: Option<&str>) -> Option<IAud
 /// coalescing so rapid slider drags are strictly in-order and sub-millisecond smooth.
 pub fn set_system_endpoint_volume(device_name_hint: Option<&str>, scalar: f32) -> bool {
     WasapiVolumeWorker::global().set(device_name_hint, scalar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_live_wasapi_render_audio_processes_smoke() {
+        let snap = poll_render_audio_snapshot(None, false);
+        println!("LIVE_WASAPI_SNAP: {:?}", snap);
+    }
 }

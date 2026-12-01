@@ -1,5 +1,6 @@
 use mdr_core::{
-    AudioProfileGuardState, BleProximityInfo, PairedHeadphoneCandidate, TransportEndpoint,
+    AudioProfileGuardState, BleProximityInfo, PairedHeadphoneCandidate, PlaybackOperation,
+    TransportEndpoint,
 };
 use thiserror::Error;
 
@@ -108,14 +109,38 @@ pub struct OsMediaMetadata {
     pub is_playing: bool,
 }
 
-pub fn poll_os_media_metadata() -> Option<OsMediaMetadata> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsMediaPollResult {
+    /// Verified local OS media session (playing via local WASAPI audio, or local paused).
+    Local(OsMediaMetadata),
+    /// Only remote-only playing session(s) exist in Windows SMTC (e.g. Spotify Connect playing
+    /// on another device with zero active WASAPI audio on this PC).
+    RemoteOnlySuppressed,
+    /// No OS media sessions exist, or platform does not expose OS SMTC polling.
+    None,
+}
+
+pub fn poll_os_media_metadata(device_name_hint: Option<&str>) -> OsMediaPollResult {
     #[cfg(target_os = "windows")]
     {
-        windows::smtc::poll_os_media_metadata()
+        windows::smtc::poll_os_media_metadata(device_name_hint)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        None
+        let _ = device_name_hint;
+        OsMediaPollResult::None
+    }
+}
+
+pub fn send_os_media_control(op: PlaybackOperation, device_name_hint: Option<&str>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::smtc::send_os_media_control(op, device_name_hint)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (op, device_name_hint);
+        false
     }
 }
 

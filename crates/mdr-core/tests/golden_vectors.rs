@@ -926,3 +926,90 @@ async fn test_setters_always_readback_and_reject_hardware_mismatch() {
     drop(session);
     sim.abort();
 }
+
+#[tokio::test]
+async fn test_os_media_authoritative_blocks_avrcp_hijack() {
+    use mdr_core::{MdrSession, PlaybackState, TransportEndpoint};
+    use tokio::sync::mpsc;
+
+    let (host_to_dev_tx, _host_to_dev_rx) = mpsc::channel::<Vec<u8>>(16);
+    let (dev_to_host_tx, dev_to_host_rx) = mpsc::channel::<Vec<u8>>(16);
+
+    let session = MdrSession::spawn(
+        TransportEndpoint {
+            peer_mac: "00:11:22:33:44:55".into(),
+            tx: host_to_dev_tx,
+            rx: dev_to_host_rx,
+            close_fn: None,
+        },
+        None,
+    );
+
+    // Seed local OS media metadata (YouTube Music) and mark OS media authoritative
+    session.set_os_media_authoritative(true);
+    session
+        .update_external_telemetry(|s| {
+            s.playback = Some(PlaybackState {
+                track_title: "Local YTM Track".into(),
+                artist: "Local Artist".into(),
+                album: String::new(),
+                genre: String::new(),
+                player_name: "YouTube Music".into(),
+                is_playing: Some(true),
+                volume_step: Some(15),
+                volume_max_steps: 31,
+            });
+        })
+        .await;
+
+    // Headset pushes unsolicited AVRCP Spotify metadata (0xA7, status=0x02) + Paused status (0xA3) + volume (0xA9)
+    let mut seq = 0u8;
+    let mut title_payload = vec![0xA7, 0x01, 0x00, 0x02, 13];
+    title_payload.extend_from_slice(b"Spotify Track");
+    dev_to_host_tx
+        .send(encode_frame(DATA_TYPE_MDR_T1, seq, &title_payload))
+        .await
+        .unwrap();
+    seq ^= 1;
+    let mut player_payload = vec![0xA7, 0x01, 0x10, 0x02, 7];
+    player_payload.extend_from_slice(b"Spotify");
+    dev_to_host_tx
+        .send(encode_frame(DATA_TYPE_MDR_T1, seq, &player_payload))
+        .await
+        .unwrap();
+    seq ^= 1;
+    dev_to_host_tx
+        .send(encode_frame(DATA_TYPE_MDR_T1, seq, &[0xA3, 0x01, 0x00, 0x02]))
+        .await
+        .unwrap();
+    seq ^= 1;
+    // Volume updates must STILL flow through even while OS media owns track metadata
+    dev_to_host_tx
+        .send(encode_frame(DATA_TYPE_MDR_T1, seq, &[0xA9, 0x01, 0x20, 22]))
+        .await
+        .unwrap();
+    seq ^= 1;
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let snap = session.snapshot().await;
+    let pb = snap.playback.as_ref().unwrap();
+    assert_eq!(pb.track_title, "Local YTM Track");
+    assert_eq!(pb.player_name, "YouTube Music");
+    assert_eq!(pb.is_playing, Some(true));
+    assert_eq!(pb.volume_step, Some(22));
+
+    // When OS media relinquishes authority (e.g. Multipoint phone playback), AVRCP flows again
+    session.set_os_media_authoritative(false);
+    dev_to_host_tx
+        .send(encode_frame(DATA_TYPE_MDR_T1, seq, &title_payload))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert_eq!(
+        session.snapshot().await.playback.unwrap().track_title,
+        "Spotify Track"
+    );
+
+    session.disconnect().await;
+}
