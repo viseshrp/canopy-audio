@@ -948,7 +948,7 @@ async fn main() {
     state.spawn_background_monitors();
 
     // Signal ready to Electron main process
-    state.emit_event("engine-ready", json!({ "version": "0.1.0" }));
+    state.emit_event("engine-ready", json!({ "version": env!("CARGO_PKG_VERSION") }));
 
     let stdin = BufReader::new(io::stdin());
     let mut lines = stdin.lines();
