@@ -138,6 +138,20 @@ function formatTrayStatus(snap) {
   return `${model} · ${bat} · ${mode}`;
 }
 
+function emitShellAnnouncement(text, cue) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('shell-announcement', { text, cue });
+  }
+}
+
+function announceSnapshotNcAsm(snap) {
+  const kind = snap?.ncAsm?.kind;
+  if (kind === 'anc_full') emitShellAnnouncement('Noise canceling', 'anc_full');
+  else if (kind === 'anc_wind') emitShellAnnouncement('Wind noise reduction', 'anc_wind');
+  else if (kind === 'ambient') emitShellAnnouncement('Ambient sound', 'ambient');
+  else if (kind === 'off') emitShellAnnouncement('Ambient sound control off', 'off');
+}
+
 function buildTrayMenu(snap) {
   const statusLabel = formatTrayStatus(snap);
   const kind = snap?.ncAsm?.kind;
@@ -148,13 +162,19 @@ function buildTrayMenu(snap) {
       label: 'Noise Canceling (ANC Full)',
       type: 'radio',
       checked: kind === 'anc_full',
-      click: () => void rpcCall('setNcAsm', { mode: { kind: 'anc_full' } }).catch(() => {}),
+      click: () =>
+        void rpcCall('setNcAsm', { mode: { kind: 'anc_full' } })
+          .then(() => emitShellAnnouncement('Noise canceling', 'anc_full'))
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error')),
     },
     {
       label: 'Wind Noise Reduction',
       type: 'radio',
       checked: kind === 'anc_wind',
-      click: () => void rpcCall('setNcAsm', { mode: { kind: 'anc_wind' } }).catch(() => {}),
+      click: () =>
+        void rpcCall('setNcAsm', { mode: { kind: 'anc_wind' } })
+          .then(() => emitShellAnnouncement('Wind noise reduction', 'anc_wind'))
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error')),
     },
     {
       label: 'Ambient Sound (Level 20)',
@@ -163,20 +183,34 @@ function buildTrayMenu(snap) {
       click: () =>
         void rpcCall('setNcAsm', {
           mode: { kind: 'ambient', level: 20, focusOnVoice: false },
-        }).catch(() => {}),
+        })
+          .then(() => emitShellAnnouncement('Ambient sound', 'ambient'))
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error')),
     },
     {
       label: 'Ambient Sound Off',
       type: 'radio',
       checked: kind === 'off',
-      click: () => void rpcCall('setNcAsm', { mode: { kind: 'off' } }).catch(() => {}),
+      click: () =>
+        void rpcCall('setNcAsm', { mode: { kind: 'off' } })
+          .then(() => emitShellAnnouncement('Ambient sound control off', 'off'))
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error')),
     },
     { type: 'separator' },
     {
       label: 'Toggle Speak-to-Chat',
       type: 'checkbox',
       checked: Boolean(snap?.speakToChat?.enabled),
-      click: () => void rpcCall('toggleSpeakToChat').catch(() => {}),
+      click: () =>
+        void rpcCall('toggleSpeakToChat')
+          .then(() => rpcCall('getSnapshot'))
+          .then((s) =>
+            emitShellAnnouncement(
+              s?.speakToChat?.enabled ? 'Speak-to-Chat on' : 'Speak-to-Chat off',
+              s?.speakToChat?.enabled ? 'on' : 'disabled',
+            ),
+          )
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error')),
     },
     { type: 'separator' },
     { label: 'Open Canopy Audio', click: () => showMainWindow() },
@@ -235,7 +269,10 @@ function registerGlobalHotkeys(prefs) {
   if (cycle) {
     try {
       globalShortcut.register(cycle, () => {
-        void rpcCall('cycleNcAsm').catch(() => {});
+        void rpcCall('cycleNcAsm')
+          .then(() => rpcCall('getSnapshot'))
+          .then((s) => announceSnapshotNcAsm(s))
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error'));
       });
     } catch {
       // ignore invalid or conflicting accelerator
@@ -246,7 +283,15 @@ function registerGlobalHotkeys(prefs) {
   if (stc) {
     try {
       globalShortcut.register(stc, () => {
-        void rpcCall('toggleSpeakToChat').catch(() => {});
+        void rpcCall('toggleSpeakToChat')
+          .then(() => rpcCall('getSnapshot'))
+          .then((s) =>
+            emitShellAnnouncement(
+              s?.speakToChat?.enabled ? 'Speak-to-Chat on' : 'Speak-to-Chat off',
+              s?.speakToChat?.enabled ? 'on' : 'disabled',
+            ),
+          )
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error'));
       });
     } catch {
       // ignore invalid or conflicting accelerator

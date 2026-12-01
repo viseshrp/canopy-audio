@@ -1,5 +1,6 @@
 import { MessageSquare, Power, Radio, RotateCcw, Sliders, Volume2 } from 'lucide-react';
 import type {
+  AudioFeedbackMode,
   AutoPowerOffMode,
   CustomButtonMode,
   DeviceSnapshot,
@@ -10,7 +11,9 @@ import type {
 
 interface SystemPanelProps {
   snapshot: DeviceSnapshot;
+  audioFeedbackMode: AudioFeedbackMode;
   disabled: boolean;
+  onSetAudioFeedbackMode: (mode: AudioFeedbackMode) => void;
   onSetSpeakToChatEnabled: (enabled: boolean) => void;
   onSetSpeakToChatConfig: (cfg: Omit<SpeakToChatState, 'enabled'>) => void;
   onSetTouchPanel: (enabled: boolean) => void;
@@ -25,7 +28,9 @@ interface SystemPanelProps {
 
 export function SystemPanel({
   snapshot,
+  audioFeedbackMode,
   disabled,
+  onSetAudioFeedbackMode,
   onSetSpeakToChatEnabled,
   onSetSpeakToChatConfig,
   onSetTouchPanel,
@@ -275,6 +280,27 @@ export function SystemPanel({
                 checked={snapshot.voiceGuidance?.enabled === true}
                 onChange={(e) => onSetVoiceGuidance(e.currentTarget.checked)}
               />
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-label-col">
+                <label htmlFor="audio-feedback-mode-select" className="setting-label">
+                  App Change Announcements
+                </label>
+                <span className="setting-desc">
+                  Announce ANC, EQ, and setting changes made from Canopy Audio
+                </span>
+              </div>
+              <select
+                id="audio-feedback-mode-select"
+                className="studio-select"
+                value={audioFeedbackMode}
+                onChange={(e) => onSetAudioFeedbackMode(e.target.value as AudioFeedbackMode)}
+              >
+                <option value="voice">Spoken Voice</option>
+                <option value="chime">Subtle Chimes</option>
+                <option value="off">Off</option>
+              </select>
             </div>
 
             <div className="setting-row">

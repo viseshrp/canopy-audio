@@ -583,6 +583,16 @@ fn test_ipc_contract_serde_strings_match_typescript() {
         serde_json::to_string(&NcAsmMode::Ambient { level: 15, focus_on_voice: true }).unwrap(),
         "{\"kind\":\"ambient\",\"level\":15,\"focusOnVoice\":true}"
     );
+    // AppPreferences backward compatibility (missing audioFeedbackMode defaults to Voice)
+    let legacy_prefs: mdr_core::AppPreferences = serde_json::from_str(
+        r#"{"advancedMode":false,"themePreference":"system","autoConnectLastDevice":true,"lastConnectedMac":null,"hotkeys":{"cycleNcAsm":"CmdOrCtrl+Alt+A","toggleSpeakToChat":"CmdOrCtrl+Alt+S","enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_prefs.audio_feedback_mode, mdr_core::AudioFeedbackMode::Voice);
+    assert_eq!(
+        serde_json::to_string(&mdr_core::AudioFeedbackMode::Chime).unwrap(),
+        "\"chime\""
+    );
     // Live-verified 4-byte PLAY_SET_STATUS frames
     assert_eq!(
         table1::tx_set_playback_control(mdr_core::PlaybackOperation::Pause),

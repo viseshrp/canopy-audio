@@ -74,6 +74,7 @@ const api = {
   onStateChanged: (cb) => subscribe('state-changed', cb),
   onHfpDegradationDetected: (cb) => subscribe('hfp-degradation-detected', cb),
   onProtocolDiagnostic: (cb) => subscribe('protocol-diagnostic', cb),
+  onShellAnnouncement: (cb) => subscribe('shell-announcement', cb),
 };
 
 contextBridge.exposeInMainWorld('canopyAudio', api);

@@ -203,9 +203,17 @@ export interface GlobalHotkeyConfig {
   enabled: boolean;
 }
 
+export type AudioFeedbackMode = 'voice' | 'chime' | 'off';
+
+export interface ShellAnnouncement {
+  text: string;
+  cue: 'anc_full' | 'anc_wind' | 'ambient' | 'off' | 'on' | 'disabled' | 'select' | 'error';
+}
+
 export interface AppPreferences {
   advancedMode: boolean;
   themePreference: 'system' | 'light' | 'dark';
+  audioFeedbackMode?: AudioFeedbackMode;
   autoConnectLastDevice: boolean;
   lastConnectedMac: string | null;
   hotkeys: GlobalHotkeyConfig;
@@ -264,4 +272,5 @@ export interface HeadphoneControlApi {
   onStateChanged(cb: (snapshot: DeviceSnapshot) => void): () => void;
   onHfpDegradationDetected(cb: (guard: AudioProfileGuardState) => void): () => void;
   onProtocolDiagnostic(cb: (entry: ProtocolDiagnosticEntry) => void): () => void;
+  onShellAnnouncement?(cb: (announcement: ShellAnnouncement) => void): () => void;
 }

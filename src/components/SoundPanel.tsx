@@ -6,7 +6,7 @@ interface SoundPanelProps {
   snapshot: DeviceSnapshot;
   syncVersion: number;
   disabled: boolean;
-  onSetNcAsm: (mode: NcAsmMode) => void;
+  onSetNcAsm: (mode: NcAsmMode, silent?: boolean) => void;
   onSetDseeExtreme: (enabled: boolean) => void;
   onSetConnectionQuality: (mode: ConnectionQualityMode) => void;
   onRequestStartOptimizer: () => void;
@@ -70,14 +70,14 @@ export function SoundPanel({
     if (immediate) {
       if (lastAmbientSentRef.current !== lvl) {
         lastAmbientSentRef.current = lvl;
-        onSetNcAsm({ kind: 'ambient', level: lvl, focusOnVoice: vf });
+        onSetNcAsm({ kind: 'ambient', level: lvl, focusOnVoice: vf }, false);
       }
     } else {
       ambientTimerRef.current = window.setTimeout(() => {
         ambientTimerRef.current = null;
         if (lastAmbientSentRef.current !== lvl) {
           lastAmbientSentRef.current = lvl;
-          onSetNcAsm({ kind: 'ambient', level: lvl, focusOnVoice: vf });
+          onSetNcAsm({ kind: 'ambient', level: lvl, focusOnVoice: vf }, true);
         }
       }, 95);
     }

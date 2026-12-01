@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bluetooth, Headphones, RefreshCw, ShieldAlert } from 'lucide-react';
 import type {
   AppPreferences,
+  AudioFeedbackMode,
   AutomationRule,
   DeviceSnapshot,
   LocalEqProfile,
@@ -9,6 +10,12 @@ import type {
   ProtocolDiagnosticEntry,
 } from './shared/types';
 import { headphoneApi, isDemoModeRequested } from './services/api';
+import {
+  describeNcAsmFeedback,
+  playAudioFeedback,
+  type FeedbackCue,
+} from './services/audioFeedback';
+import { EQ_PRESETS } from './services/eqPresets';
 import { SidebarNav, type NavTabId } from './components/SidebarNav';
 import { PlaybackBar } from './components/PlaybackBar';
 import { SoundPanel } from './components/SoundPanel';
@@ -59,6 +66,7 @@ const INITIAL_SNAPSHOT: DeviceSnapshot = {
 const INITIAL_PREFS: AppPreferences = {
   advancedMode: false,
   themePreference: 'system',
+  audioFeedbackMode: 'voice',
   autoConnectLastDevice: true,
   lastConnectedMac: null,
   hotkeys: {
@@ -84,6 +92,9 @@ export function App() {
   const [politeMsg, setPoliteMsg] = useState('');
   const [assertiveMsg, setAssertiveMsg] = useState('');
   const actionSeqRef = useRef(0);
+  const audioFeedbackMode: AudioFeedbackMode = preferences.audioFeedbackMode ?? 'voice';
+  const audioFeedbackModeRef = useRef<AudioFeedbackMode>(audioFeedbackMode);
+  audioFeedbackModeRef.current = audioFeedbackMode;
 
   const isReady = snapshot.connectionState === 'ready';
   const demoMode = isDemoModeRequested();
@@ -104,16 +115,26 @@ export function App() {
   }, []);
 
   const runAction = useCallback(
-    async (fn: () => Promise<void>, successNotice?: string) => {
+    async (
+      fn: () => Promise<void>,
+      successNotice?: string,
+      audioCue?: { text: string; cue: FeedbackCue } | null,
+    ) => {
       const seq = ++actionSeqRef.current;
       setErrorBanner(null);
       try {
         await fn();
         if (successNotice) announce(successNotice);
+        if (audioCue) {
+          playAudioFeedback(audioFeedbackModeRef.current, audioCue.text, audioCue.cue);
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setErrorBanner(msg);
         announce(msg, true);
+        if (audioCue) {
+          playAudioFeedback(audioFeedbackModeRef.current, 'Setting not applied', 'error');
+        }
       } finally {
         if (actionSeqRef.current === seq) {
           try {
@@ -210,12 +231,17 @@ export function App() {
     const unsubDiag = headphoneApi.onProtocolDiagnostic((entry) => {
       setDiagnostics((prev) => [...prev.slice(-249), entry]);
     });
+    const unsubShell =
+      headphoneApi.onShellAnnouncement?.((ev) => {
+        playAudioFeedback(audioFeedbackModeRef.current, ev.text, ev.cue);
+      }) ?? (() => {});
 
     return () => {
       active = false;
       unsubState();
       unsubHfp();
       unsubDiag();
+      unsubShell();
     };
   }, [announce, applyConfirmedSnapshot, scanDevices]);
 
@@ -276,22 +302,31 @@ export function App() {
         dialog.targetEnabled
           ? 'Multipoint enabled; headset Bluetooth is restarting'
           : 'Multipoint disabled; headset Bluetooth is restarting',
+        {
+          text: dialog.targetEnabled ? 'Multipoint enabled' : 'Multipoint disabled',
+          cue: dialog.targetEnabled ? 'on' : 'disabled',
+        },
       );
     } else if (dialog.kind === 'optimizer') {
       void runAction(
         () => headphoneApi.startNcOptimizer(),
         'NC Optimizer calibration started (11 seconds)',
+        { text: 'Optimizer started', cue: 'on' },
       );
     } else if (dialog.kind === 'reset_defaults') {
       setBusy(true);
-      void runAction(async () => {
-        try {
-          const snap = await headphoneApi.resetAllToDefaults(true);
-          setSnapshot(snap);
-        } finally {
-          setBusy(false);
-        }
-      }, 'All headphone settings restored to factory defaults');
+      void runAction(
+        async () => {
+          try {
+            const snap = await headphoneApi.resetAllToDefaults(true);
+            applyConfirmedSnapshot(snap);
+          } finally {
+            setBusy(false);
+          }
+        },
+        'All headphone settings restored to factory defaults',
+        { text: 'Settings reset to defaults', cue: 'select' },
+      );
     } else if (dialog.kind === 'power_off') {
       void runAction(
         () => headphoneApi.powerOffHeadphones(true),
@@ -474,24 +509,39 @@ export function App() {
                 snapshot={snapshot}
                 syncVersion={syncVersion}
                 disabled={!isReady}
-                onSetNcAsm={(mode) =>
+                onSetNcAsm={(mode, silent) => {
+                  const cue = silent ? null : describeNcAsmFeedback(mode, snapshot.ncAsm);
                   void runAction(
                     () => headphoneApi.setNcAsm(mode),
                     `Ambient mode set to ${mode.kind}`,
-                  )
-                }
+                    cue,
+                  );
+                }}
                 onSetDseeExtreme={(enabled) =>
                   void runAction(
                     () => headphoneApi.setDseeExtreme(enabled),
                     `DSEE Extreme ${enabled ? 'enabled' : 'disabled'}`,
+                    {
+                      text: enabled ? 'DSEE Extreme on' : 'DSEE Extreme off',
+                      cue: enabled ? 'on' : 'disabled',
+                    },
                   )
                 }
                 onSetConnectionQuality={(mode) =>
-                  void runAction(() => headphoneApi.setConnectionQuality(mode))
+                  void runAction(() => headphoneApi.setConnectionQuality(mode), undefined, {
+                    text:
+                      mode === 'sound_quality'
+                        ? 'Priority on sound quality'
+                        : 'Priority on stable connection',
+                    cue: 'select',
+                  })
                 }
                 onRequestStartOptimizer={() => setActiveDialog({ kind: 'optimizer' })}
                 onCancelOptimizer={() =>
-                  void runAction(() => headphoneApi.cancelNcOptimizer(), 'NC Optimizer cancelled')
+                  void runAction(() => headphoneApi.cancelNcOptimizer(), 'NC Optimizer cancelled', {
+                    text: 'Optimizer cancelled',
+                    cue: 'disabled',
+                  })
                 }
               />
             </div>
@@ -511,16 +561,22 @@ export function App() {
                 disabled={!isReady}
                 advancedMode={preferences.advancedMode}
                 localProfiles={localProfiles}
-                onSelectPreset={(preset) =>
+                onSelectPreset={(preset) => {
+                  const label = EQ_PRESETS.find((p) => p.id === preset)?.label ?? preset;
                   void runAction(
                     () => headphoneApi.setEqPreset(preset),
-                    `Equalizer set to ${preset}`,
-                  )
-                }
+                    `Equalizer set to ${label}`,
+                    {
+                      text: preset === 'off' ? 'Equalizer off' : `Equalizer ${label}`,
+                      cue: preset === 'off' ? 'disabled' : 'select',
+                    },
+                  );
+                }}
                 onApplyCustomBands={(slot, bands) =>
                   void runAction(
                     () => headphoneApi.setEqCustomBands(slot, bands),
                     `Custom equalizer applied to ${slot}`,
+                    { text: 'Custom equalizer applied', cue: 'select' },
                   )
                 }
                 onSaveLocalProfile={(profile) =>
@@ -547,30 +603,69 @@ export function App() {
               </div>
               <SystemPanel
                 snapshot={snapshot}
+                audioFeedbackMode={audioFeedbackMode}
                 disabled={!isReady}
+                onSetAudioFeedbackMode={(mode) => {
+                  void persistPreferences({ ...preferences, audioFeedbackMode: mode });
+                  if (mode === 'voice') {
+                    playAudioFeedback('voice', 'Voice announcements on', 'on');
+                  } else if (mode === 'chime') {
+                    playAudioFeedback('chime', 'Subtle chimes on', 'on');
+                  }
+                }}
                 onSetSpeakToChatEnabled={(enabled) =>
                   void runAction(
                     () => headphoneApi.setSpeakToChatEnabled(enabled),
                     `Speak-to-Chat ${enabled ? 'enabled' : 'disabled'}`,
+                    {
+                      text: enabled ? 'Speak-to-Chat on' : 'Speak-to-Chat off',
+                      cue: enabled ? 'on' : 'disabled',
+                    },
                   )
                 }
                 onSetSpeakToChatConfig={(cfg) =>
-                  void runAction(() => headphoneApi.setSpeakToChatConfig(cfg))
+                  void runAction(() => headphoneApi.setSpeakToChatConfig(cfg), undefined, {
+                    text: 'Speak-to-Chat updated',
+                    cue: 'select',
+                  })
                 }
                 onSetTouchPanel={(enabled) =>
-                  void runAction(() => headphoneApi.setTouchPanelEnabled(enabled))
+                  void runAction(() => headphoneApi.setTouchPanelEnabled(enabled), undefined, {
+                    text: enabled ? 'Touch panel on' : 'Touch panel off',
+                    cue: enabled ? 'on' : 'disabled',
+                  })
                 }
                 onSetWearDetection={(enabled) =>
-                  void runAction(() => headphoneApi.setWearDetectionEnabled(enabled))
+                  void runAction(() => headphoneApi.setWearDetectionEnabled(enabled), undefined, {
+                    text: enabled ? 'Auto pause on' : 'Auto pause off',
+                    cue: enabled ? 'on' : 'disabled',
+                  })
                 }
                 onSetAutoPowerOff={(mode) =>
-                  void runAction(() => headphoneApi.setAutoPowerOff(mode))
+                  void runAction(() => headphoneApi.setAutoPowerOff(mode), undefined, {
+                    text:
+                      mode === 'off_when_removed'
+                        ? 'Auto power off when removed'
+                        : 'Auto power off disabled',
+                    cue: 'select',
+                  })
                 }
                 onSetCustomButton={(mode) =>
-                  void runAction(() => headphoneApi.setCustomButton(mode))
+                  void runAction(() => headphoneApi.setCustomButton(mode), undefined, {
+                    text:
+                      mode === 'ambient_sound_control'
+                        ? 'Custom button set to ambient sound control'
+                        : mode === 'os_voice_assistant'
+                          ? 'Custom button set to voice assistant'
+                          : 'Custom button disabled',
+                    cue: 'select',
+                  })
                 }
                 onSetVoiceGuidance={(enabled) =>
-                  void runAction(() => headphoneApi.setVoiceGuidanceEnabled(enabled))
+                  void runAction(() => headphoneApi.setVoiceGuidanceEnabled(enabled), undefined, {
+                    text: enabled ? 'Headset voice guide on' : 'Headset voice guide off',
+                    cue: enabled ? 'on' : 'disabled',
+                  })
                 }
                 onRequestMultipointToggle={(targetEnabled) =>
                   setActiveDialog({ kind: 'multipoint', targetEnabled })
@@ -628,6 +723,10 @@ export function App() {
                   void runAction(
                     () => headphoneApi.setPairingMode(enabled),
                     enabled ? 'Pairing mode active' : 'Pairing mode exited',
+                    {
+                      text: enabled ? 'Bluetooth pairing mode on' : 'Pairing mode off',
+                      cue: enabled ? 'on' : 'disabled',
+                    },
                   )
                 }
                 onExportDiagnostics={() => void handleExportDiagnostics()}

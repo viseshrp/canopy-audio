@@ -467,11 +467,27 @@ impl Default for GlobalHotkeyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioFeedbackMode {
+    Voice,
+    Chime,
+    Off,
+}
+
+impl Default for AudioFeedbackMode {
+    fn default() -> Self {
+        Self::Voice
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
     pub advanced_mode: bool,
     pub theme_preference: String, // "system" | "light" | "dark"
+    #[serde(default)]
+    pub audio_feedback_mode: AudioFeedbackMode,
     pub auto_connect_last_device: bool,
     pub last_connected_mac: Option<String>,
     pub hotkeys: GlobalHotkeyConfig,
@@ -482,6 +498,7 @@ impl Default for AppPreferences {
         Self {
             advanced_mode: false,
             theme_preference: "system".to_string(),
+            audio_feedback_mode: AudioFeedbackMode::Voice,
             auto_connect_last_device: true,
             last_connected_mac: None,
             hotkeys: GlobalHotkeyConfig::default(),

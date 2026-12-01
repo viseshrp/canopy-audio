@@ -149,6 +149,7 @@ function createDemoApi(): HeadphoneControlApi {
   let prefs: AppPreferences = {
     advancedMode: false,
     themePreference: 'system',
+    audioFeedbackMode: 'voice',
     autoConnectLastDevice: true,
     lastConnectedMac: 'AA:BB:CC:DD:EE:01',
     hotkeys: {
@@ -415,6 +416,9 @@ function createDemoApi(): HeadphoneControlApi {
     onProtocolDiagnostic(cb) {
       diagListeners.add(cb);
       return () => diagListeners.delete(cb);
+    },
+    onShellAnnouncement() {
+      return () => {};
     },
   };
 }
