@@ -1,6 +1,7 @@
 import {
   Activity,
   AudioLines,
+  BarChart3,
   ChevronRight,
   Leaf,
   Monitor,
@@ -16,7 +17,7 @@ import {
 import { estimateBatteryProfile, formatEstHours } from '../services/batteryEstimate';
 import type { AppPreferences, DeviceSnapshot } from '../shared/types';
 
-export type NavTabId = 'sound' | 'equalizer' | 'system' | 'guard' | 'diagnostics';
+export type NavTabId = 'sound' | 'equalizer' | 'system' | 'usage' | 'guard' | 'diagnostics';
 
 interface SidebarNavProps {
   snapshot: DeviceSnapshot;
@@ -96,6 +97,7 @@ export function SidebarNav({
     { id: 'sound', label: 'Sound & ANC', Icon: AudioLines },
     { id: 'equalizer', label: 'Equalizer', Icon: Sliders },
     { id: 'system', label: 'System', Icon: Settings },
+    { id: 'usage', label: 'Usage & Stats', Icon: BarChart3 },
   ];
 
   const advItems: Array<{ id: NavTabId; label: string; Icon: typeof Activity }> = [
@@ -194,11 +196,13 @@ export function SidebarNav({
                 </label>
               </div>
               <span id="sidebar-battery-saver-hint" className="sidebar-saver-hint tabular">
-                {batterySaverOn
-                  ? `Minimal power · ${formatEstHours(batteryEstimate?.remainingHours ?? null)} left`
-                  : batteryEstimate?.remainingHours !== null
-                    ? `${formatEstHours(batteryEstimate?.remainingHours ?? null)} left · up to ${formatEstHours(batteryEstimate?.saverRemainingHours ?? null)}`
-                    : `Up to ~${batteryEstimate?.saverMaxHours ?? 38}h max`}
+                {charging && batteryEstimate?.timeToFullHours !== null && batteryEstimate?.timeToFullHours !== undefined
+                  ? `Charging · ${formatEstHours(batteryEstimate.timeToFullHours)} to full`
+                  : batterySaverOn
+                    ? `Minimal power · ${formatEstHours(batteryEstimate?.remainingHours ?? null)} left`
+                    : batteryEstimate?.remainingHours !== null
+                      ? `${formatEstHours(batteryEstimate?.remainingHours ?? null)} left · saver ${formatEstHours(batteryEstimate?.saverRemainingHours ?? null)}`
+                      : `Up to ~${batteryEstimate?.saverMaxHours ?? 38}h max`}
               </span>
             </div>
             <input
@@ -214,6 +218,27 @@ export function SidebarNav({
               onChange={(e) => onToggleBatterySaver(e.currentTarget.checked)}
             />
           </div>
+        )}
+
+        {/* Disconnected Analytics shortcut so historical database stays accessible offline */}
+        {!isReady && (
+          <nav aria-label="Offline analytics">
+            <div className="sidebar-section-label">Analytics</div>
+            <div className="sidebar-nav" role="tablist" aria-orientation="vertical">
+              <button
+                id="tab-usage"
+                role="tab"
+                type="button"
+                className="nav-item"
+                aria-selected={activeTab === 'usage'}
+                aria-controls="panel-usage"
+                onClick={() => onSelectTab(activeTab === 'usage' ? 'sound' : 'usage')}
+              >
+                <BarChart3 size={16} aria-hidden="true" />
+                <span>{activeTab === 'usage' ? 'Back to Connect' : 'Usage & Stats'}</span>
+              </button>
+            </div>
+          </nav>
         )}
 
         {/* Primary Views */}

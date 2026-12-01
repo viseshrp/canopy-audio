@@ -1,5 +1,9 @@
 import { Leaf, MessageSquare, Power, Radio, RotateCcw, Sliders, Volume2 } from 'lucide-react';
-import { estimateBatteryProfile, formatEstHours } from '../services/batteryEstimate';
+import {
+  describeForecastSource,
+  estimateBatteryProfile,
+  formatDurationHours,
+} from '../services/batteryEstimate';
 import type {
   AudioFeedbackMode,
   AutoPowerOffMode,
@@ -88,9 +92,11 @@ export function SystemPanel({
               </span>
             </div>
             <p id="battery-saver-desc" className="card-subtitle">
-              {bs.enabled
-                ? `Est. ${formatEstHours(estimate.remainingHours)} remaining (~${estimate.maxHours}h full). Turn off to restore your previous settings, or adjust any managed setting to exit automatically.`
-                : `Est. ${formatEstHours(estimate.remainingHours)} remaining (~${estimate.maxHours}h full). Minimal mode disables high-drain DSP & sensors for up to ~${estimate.saverMaxHours}h without dropping Bluetooth.`}
+              {snapshot.isCharging && estimate.timeToFullHours !== null
+                ? `Charging (${formatDurationHours(estimate.timeToFullHours, 'narrow')} to full · ${describeForecastSource(estimate.source, estimate.trainingIntervals)}). Minimal mode disables high-drain DSP & sensors for ~${estimate.saverMaxHours}h full runtime.`
+                : bs.enabled
+                  ? `Stabilized est. ${formatDurationHours(estimate.remainingHours, 'short')} remaining (~${estimate.maxHours}h full · ${describeForecastSource(estimate.source, estimate.trainingIntervals)}). Turn off to restore your previous settings, or adjust any managed setting to exit automatically.`
+                  : `Stabilized est. ${formatDurationHours(estimate.remainingHours, 'short')} remaining (~${estimate.maxHours}h full · ${describeForecastSource(estimate.source, estimate.trainingIntervals)}). Minimal mode targets ~${estimate.saverMaxHours}h full without dropping Bluetooth.`}
             </p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

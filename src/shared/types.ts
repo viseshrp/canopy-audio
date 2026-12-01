@@ -157,6 +157,163 @@ export interface BatterySaverState {
   savedSettings?: BatterySaverBackup | null;
 }
 
+export type ForecastSource =
+  | 'prior_calibrated'
+  | 'bayesian_blended'
+  | 'personalized_bayesian'
+  | 'charging_estimate';
+
+export interface BatteryForecast {
+  remainingHours: number | null;
+  lowHours: number | null;
+  highHours: number | null;
+  saverRemainingHours: number | null;
+  instantRemainingHours: number | null;
+  fullChargeHours: number;
+  saverFullChargeHours: number;
+  stabilizedDrainPctPerHr: number;
+  currentDrainPctPerHr: number;
+  effectiveSocPct: number | null;
+  gaugeStepPct: number;
+  confidencePct: number;
+  estimatedHealthPct: number | null;
+  trainingIntervals: number;
+  totalObservedDrainPct: number;
+  source: ForecastSource;
+  timeToFullHours: number | null;
+  chargeRatePctPerHr: number | null;
+  updatedAtMs: number;
+}
+
+export type UsageTimeRange = '24h' | '7d' | '30d' | 'all';
+
+export interface TelemetryPoint {
+  tsMs: number;
+  batteryPct: number | null;
+  isCharging: boolean;
+  ncMode: string;
+  codec: string;
+  dseeOn: boolean;
+  stcOn: boolean;
+  eqOn: boolean;
+  batterySaverOn: boolean;
+  isPlaying: boolean;
+  isHfpCall: boolean;
+  volumePct: number | null;
+}
+
+export interface DailyUsageBucket {
+  bucketKey: string;
+  label: string;
+  startTsMs: number;
+  totalHours: number;
+  playingHours: number;
+  ancHours: number;
+  ambientHours: number;
+  offHours: number;
+  dseeHours: number;
+  eqHours: number;
+  saverHours: number;
+  hfpHours: number;
+  batteryDrainedPct: number;
+  avgDrainPctPerHr: number | null;
+}
+
+export interface UsageSessionRecord {
+  id: number;
+  startedAtMs: number;
+  endedAtMs: number;
+  durationSec: number;
+  playingSec: number;
+  startBattery: number | null;
+  endBattery: number | null;
+  wasCharging: boolean;
+  dominantNcMode: string;
+  dominantCodec: string;
+  avgVolumePct: number | null;
+  drainRatePctPerHr: number | null;
+  active: boolean;
+}
+
+export interface DrainIntervalRecord {
+  id: number;
+  startTsMs: number;
+  endTsMs: number;
+  durationSec: number;
+  startBattery: number;
+  endBattery: number;
+  deltaPct: number;
+  observedRatePctPerHr: number;
+  predictedRatePctPerHr: number;
+  residualPctPerHr: number;
+  isFirstStep: boolean;
+  fAnc: number;
+  fAmbient: number;
+  fDsee: number;
+  fStc: number;
+  fEq: number;
+  fLdac: number;
+  fPlaying: number;
+  fHfpCall: number;
+}
+
+export interface FeatureDrainCoefficient {
+  id: string;
+  label: string;
+  category: string;
+  learnedPctPerHr: number;
+  priorPctPerHr: number;
+  stdErrorPctPerHr: number;
+  historicalDutyCycle: number;
+  activeNow: boolean;
+}
+
+export interface ProjectionPoint {
+  tsMs: number;
+  offsetHours: number;
+  expectedPct: number;
+  lowPct: number;
+  highPct: number;
+  saverPct: number;
+}
+
+export interface UsageSummaryMetrics {
+  totalConnectedHours: number;
+  totalPlayingHours: number;
+  totalHfpCallHours: number;
+  totalSaverHours: number;
+  totalSessions: number;
+  totalSamples: number;
+  totalChargeCycles: number;
+  observedAvgDrainPctPerHr: number | null;
+  modelMaePctPerHr: number | null;
+  modelRmsePctPerHr: number | null;
+  rSquared: number | null;
+  avgVolumePct: number | null;
+  ancSharePct: number;
+  ambientSharePct: number;
+  offSharePct: number;
+  dseeSharePct: number;
+  eqSharePct: number;
+  stcSharePct: number;
+}
+
+export interface UsageStatsReport {
+  range: UsageTimeRange;
+  deviceMac: string | null;
+  deviceModel: string | null;
+  databasePath: string;
+  databaseSizeBytes: number;
+  forecast: BatteryForecast;
+  summary: UsageSummaryMetrics;
+  timeline: TelemetryPoint[];
+  projection: ProjectionPoint[];
+  dailyBuckets: DailyUsageBucket[];
+  featureCoefficients: FeatureDrainCoefficient[];
+  recentSessions: UsageSessionRecord[];
+  drainIntervals: DrainIntervalRecord[];
+}
+
 export interface DeviceSnapshot {
   connectionState: ConnectionState;
   lastError: string | null;
@@ -182,6 +339,7 @@ export interface DeviceSnapshot {
   audioGuard: AudioProfileGuardState;
   bleProximity: BleProximityInfo;
   batterySaver?: BatterySaverState;
+  batteryForecast?: BatteryForecast | null;
 }
 
 export interface AutomationRule {
@@ -289,6 +447,9 @@ export interface HeadphoneControlApi {
   savePreferences(prefs: AppPreferences): Promise<void>;
   getRecentDiagnostics(): Promise<ProtocolDiagnosticEntry[]>;
   exportAnonymizedDiagnostics(): Promise<string>;
+  getUsageStatistics(range?: UsageTimeRange): Promise<UsageStatsReport>;
+  exportUsageTelemetry(range?: UsageTimeRange): Promise<string>;
+  clearUsageHistory(currentDeviceOnly?: boolean): Promise<void>;
 
   // Push Subscriptions (Backend -> UI)
   onStateChanged(cb: (snapshot: DeviceSnapshot) => void): () => void;

@@ -73,6 +73,18 @@ const api = {
   getRecentDiagnostics: () => ipcRenderer.invoke('canopy:rpc', 'getRecentDiagnostics'),
   exportAnonymizedDiagnostics: () =>
     ipcRenderer.invoke('canopy:rpc', 'exportAnonymizedDiagnostics'),
+  getUsageStatistics: (range = '7d') =>
+    ipcRenderer.invoke('canopy:rpc', 'getUsageStatistics', {
+      range,
+      tzOffsetMinutes: new Date().getTimezoneOffset(),
+    }),
+  exportUsageTelemetry: (range = 'all') =>
+    ipcRenderer.invoke('canopy:rpc', 'exportUsageTelemetry', {
+      range,
+      tzOffsetMinutes: new Date().getTimezoneOffset(),
+    }),
+  clearUsageHistory: (currentDeviceOnly = false) =>
+    ipcRenderer.invoke('canopy:rpc', 'clearUsageHistory', { currentDeviceOnly }),
 
   // Push Events
   onStateChanged: (cb) => subscribe('state-changed', cb),

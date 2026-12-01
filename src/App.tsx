@@ -21,6 +21,7 @@ import { PlaybackBar } from './components/PlaybackBar';
 import { SoundPanel } from './components/SoundPanel';
 import { EqualizerStudio } from './components/EqualizerStudio';
 import { SystemPanel } from './components/SystemPanel';
+import { UsagePanel } from './components/UsagePanel';
 import { AudioGuardAndAutoPanel, DiagnosticsPanel } from './components/AdvancedPanel';
 import { GuardedDialogs, type GuardedDialogKind } from './components/GuardedDialogs';
 import { DevicePickerDialog } from './components/DevicePickerDialog';
@@ -187,9 +188,11 @@ export function App() {
           ? 'Equalizer'
           : activeTab === 'system'
             ? 'System'
-            : activeTab === 'guard'
-              ? 'Audio Guard'
-              : 'Diagnostics';
+            : activeTab === 'usage'
+              ? 'Usage & Stats'
+              : activeTab === 'guard'
+                ? 'Audio Guard'
+                : 'Diagnostics';
     document.title = model ? `${tabTitle} — ${model} · Canopy Audio` : `${tabTitle} · Canopy Audio`;
   }, [activeTab, snapshot.identity?.modelName]);
 
@@ -481,7 +484,7 @@ export function App() {
           )}
 
           {/* Disconnected Onboarding State */}
-          {!isReady && (
+          {!isReady && activeTab !== 'usage' && (
             <section className="studio-card connect-hero" aria-label="Connect headphones">
               <div
                 style={{
@@ -725,7 +728,14 @@ export function App() {
             </div>
           )}
 
-          {/* View 4 (Advanced): Audio Guard & Automation */}
+          {/* View 4: Usage & Battery Intelligence (available connected or offline) */}
+          {activeTab === 'usage' && (
+            <div id="panel-usage" role="tabpanel" aria-labelledby="tab-usage">
+              <UsagePanel snapshot={snapshot} onNotice={(msg) => announce(msg)} />
+            </div>
+          )}
+
+          {/* View 5 (Advanced): Audio Guard & Automation */}
           {isReady && preferences.advancedMode && activeTab === 'guard' && (
             <div id="panel-guard" role="tabpanel" aria-labelledby="tab-guard" className="panel-stack">
               <div className="stage-header">

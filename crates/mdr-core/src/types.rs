@@ -409,6 +409,199 @@ pub struct DeviceSnapshot {
     pub ble_proximity: BleProximityInfo,
     #[serde(default)]
     pub battery_saver: BatterySaverState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_forecast: Option<BatteryForecast>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ForecastSource {
+    #[default]
+    PriorCalibrated,
+    BayesianBlended,
+    PersonalizedBayesian,
+    ChargingEstimate,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryForecast {
+    pub remaining_hours: Option<f64>,
+    pub low_hours: Option<f64>,
+    pub high_hours: Option<f64>,
+    pub saver_remaining_hours: Option<f64>,
+    pub instant_remaining_hours: Option<f64>,
+    pub full_charge_hours: f64,
+    pub saver_full_charge_hours: f64,
+    pub stabilized_drain_pct_per_hr: f64,
+    pub current_drain_pct_per_hr: f64,
+    pub effective_soc_pct: Option<f64>,
+    pub gauge_step_pct: f64,
+    pub confidence_pct: u8,
+    pub estimated_health_pct: Option<f64>,
+    pub training_intervals: u32,
+    pub total_observed_drain_pct: f64,
+    pub source: ForecastSource,
+    pub time_to_full_hours: Option<f64>,
+    pub charge_rate_pct_per_hr: Option<f64>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageTimeRange {
+    #[serde(rename = "24h")]
+    Hours24,
+    #[default]
+    #[serde(rename = "7d")]
+    Days7,
+    #[serde(rename = "30d")]
+    Days30,
+    #[serde(rename = "all")]
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryPoint {
+    pub ts_ms: u64,
+    pub battery_pct: Option<u8>,
+    pub is_charging: bool,
+    pub nc_mode: String,
+    pub codec: String,
+    pub dsee_on: bool,
+    pub stc_on: bool,
+    pub eq_on: bool,
+    pub battery_saver_on: bool,
+    pub is_playing: bool,
+    pub is_hfp_call: bool,
+    pub volume_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyUsageBucket {
+    pub bucket_key: String,
+    pub label: String,
+    pub start_ts_ms: u64,
+    pub total_hours: f64,
+    pub playing_hours: f64,
+    pub anc_hours: f64,
+    pub ambient_hours: f64,
+    pub off_hours: f64,
+    pub dsee_hours: f64,
+    pub eq_hours: f64,
+    pub saver_hours: f64,
+    pub hfp_hours: f64,
+    pub battery_drained_pct: f64,
+    pub avg_drain_pct_per_hr: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSessionRecord {
+    pub id: i64,
+    pub started_at_ms: u64,
+    pub ended_at_ms: u64,
+    pub duration_sec: f64,
+    pub playing_sec: f64,
+    pub start_battery: Option<u8>,
+    pub end_battery: Option<u8>,
+    pub was_charging: bool,
+    pub dominant_nc_mode: String,
+    pub dominant_codec: String,
+    pub avg_volume_pct: Option<f64>,
+    pub drain_rate_pct_per_hr: Option<f64>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrainIntervalRecord {
+    pub id: i64,
+    pub start_ts_ms: u64,
+    pub end_ts_ms: u64,
+    pub duration_sec: f64,
+    pub start_battery: u8,
+    pub end_battery: u8,
+    pub delta_pct: f64,
+    pub observed_rate_pct_per_hr: f64,
+    pub predicted_rate_pct_per_hr: f64,
+    pub residual_pct_per_hr: f64,
+    pub is_first_step: bool,
+    pub f_anc: f64,
+    pub f_ambient: f64,
+    pub f_dsee: f64,
+    pub f_stc: f64,
+    pub f_eq: f64,
+    pub f_ldac: f64,
+    pub f_playing: f64,
+    pub f_hfp_call: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureDrainCoefficient {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub learned_pct_per_hr: f64,
+    pub prior_pct_per_hr: f64,
+    pub std_error_pct_per_hr: f64,
+    pub historical_duty_cycle: f64,
+    pub active_now: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectionPoint {
+    pub ts_ms: u64,
+    pub offset_hours: f64,
+    pub expected_pct: f64,
+    pub low_pct: f64,
+    pub high_pct: f64,
+    pub saver_pct: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummaryMetrics {
+    pub total_connected_hours: f64,
+    pub total_playing_hours: f64,
+    pub total_hfp_call_hours: f64,
+    pub total_saver_hours: f64,
+    pub total_sessions: u32,
+    pub total_samples: u64,
+    pub total_charge_cycles: f64,
+    pub observed_avg_drain_pct_per_hr: Option<f64>,
+    pub model_mae_pct_per_hr: Option<f64>,
+    pub model_rmse_pct_per_hr: Option<f64>,
+    pub r_squared: Option<f64>,
+    pub avg_volume_pct: Option<f64>,
+    pub anc_share_pct: f64,
+    pub ambient_share_pct: f64,
+    pub off_share_pct: f64,
+    pub dsee_share_pct: f64,
+    pub eq_share_pct: f64,
+    pub stc_share_pct: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageStatsReport {
+    pub range: UsageTimeRange,
+    pub device_mac: Option<String>,
+    pub device_model: Option<String>,
+    pub database_path: String,
+    pub database_size_bytes: u64,
+    pub forecast: BatteryForecast,
+    pub summary: UsageSummaryMetrics,
+    pub timeline: Vec<TelemetryPoint>,
+    pub projection: Vec<ProjectionPoint>,
+    pub daily_buckets: Vec<DailyUsageBucket>,
+    pub feature_coefficients: Vec<FeatureDrainCoefficient>,
+    pub recent_sessions: Vec<UsageSessionRecord>,
+    pub drain_intervals: Vec<DrainIntervalRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,16 +1,18 @@
 mod automation;
+mod battery_model;
 mod storage;
+mod telemetry_db;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mdr_core::{
     AppPreferences, AudioProfileGuardState, AutoPowerOffMode, AutomationRule, BatterySaverBackup,
     BatterySaverState, ConnectionQualityMode, ConnectionState, CustomButtonMode, CustomEqSlot,
     DeviceSnapshot, EqBands, EqPresetId, LocalEqProfile, MdrSession, NcAsmMode, PlaybackOperation,
-    SpeakToChatConfig,
+    SpeakToChatConfig, UsageTimeRange,
 };
 use os_bridge::{BleWatcherHandle, OsMediaPollResult};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,14 @@ use tracing::{info, warn};
 
 use crate::automation::AutomationEngine;
 use crate::storage::AppStorage;
+use crate::telemetry_db::TelemetryStore;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Deserialize)]
 struct RpcRequest {
@@ -186,6 +196,7 @@ fn snapshot_violates_battery_saver(snap: &DeviceSnapshot) -> bool {
 struct EngineState {
     out_tx: mpsc::UnboundedSender<String>,
     storage: AppStorage,
+    telemetry: Mutex<TelemetryStore>,
     session: RwLock<Option<MdrSession>>,
     latest_snapshot: RwLock<DeviceSnapshot>,
     ble_watcher: StdMutex<Option<BleWatcherHandle>>,
@@ -239,26 +250,34 @@ impl EngineState {
     async fn emit_snapshot(&self, snap: &DeviceSnapshot) -> DeviceSnapshot {
         self.reconcile_battery_saver_with_hardware(snap).await;
         let bs = self.battery_saver.read().await.clone();
-        let merged = {
-            let mut guard = self.latest_snapshot.write().await;
-            let mut next = snap.clone();
-            next.battery_saver = bs;
-            if next.audio_guard.a2dp_endpoint_name.is_none()
+        let mut next = {
+            let guard = self.latest_snapshot.read().await;
+            let mut n = snap.clone();
+            n.battery_saver = bs;
+            if n.audio_guard.a2dp_endpoint_name.is_none()
                 && guard.audio_guard.a2dp_endpoint_name.is_some()
             {
-                next.audio_guard = guard.audio_guard.clone();
-            } else if next.audio_guard.system_volume_percent.is_none()
+                n.audio_guard = guard.audio_guard.clone();
+            } else if n.audio_guard.system_volume_percent.is_none()
                 && guard.audio_guard.system_volume_percent.is_some()
             {
-                next.audio_guard.system_volume_percent = guard.audio_guard.system_volume_percent;
+                n.audio_guard.system_volume_percent = guard.audio_guard.system_volume_percent;
             }
-            *guard = next.clone();
-            next
+            n
         };
-        if let Ok(val) = serde_json::to_value(&merged) {
+        if next.connection_state == ConnectionState::Ready {
+            let now_ms = now_epoch_ms();
+            let fc = self.telemetry.lock().await.record_snapshot(&next, now_ms, false);
+            next.battery_forecast = fc;
+        }
+        {
+            let mut guard = self.latest_snapshot.write().await;
+            *guard = next.clone();
+        }
+        if let Ok(val) = serde_json::to_value(&next) {
             self.emit_event("state-changed", val);
         }
-        merged
+        next
     }
 
     async fn snapshot(&self) -> DeviceSnapshot {
@@ -276,6 +295,10 @@ impl EngineState {
         };
         self.reconcile_battery_saver_with_hardware(&snap).await;
         snap.battery_saver = self.battery_saver.read().await.clone();
+        if snap.connection_state == ConnectionState::Ready {
+            let now_ms = now_epoch_ms();
+            snap.battery_forecast = self.telemetry.lock().await.current_forecast(&snap, now_ms);
+        }
         snap
     }
 
@@ -644,6 +667,7 @@ impl EngineState {
     }
 
     async fn disconnect(&self) {
+        self.telemetry.lock().await.end_active_session(now_epoch_ms());
         if let Ok(mut w) = self.ble_watcher.lock() {
             *w = None;
         }
@@ -653,6 +677,7 @@ impl EngineState {
         }
         let mut snap = self.latest_snapshot.read().await.clone();
         snap.connection_state = ConnectionState::Disconnected;
+        snap.battery_forecast = None;
         self.emit_snapshot(&snap).await;
     }
 
@@ -1125,6 +1150,67 @@ impl EngineState {
                 };
                 serde_json::to_value(list).map_err(|e| e.to_string())
             }
+            "getUsageStatistics" => {
+                let range: UsageTimeRange = params
+                    .get("range")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or(UsageTimeRange::Days7);
+                let tz_offset_minutes = params
+                    .get("tzOffsetMinutes")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let snap = self.snapshot().await;
+                let now_ms = now_epoch_ms();
+                let report = self
+                    .telemetry
+                    .lock()
+                    .await
+                    .build_usage_report(range, tz_offset_minutes, &snap, now_ms)?;
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
+            "exportUsageTelemetry" => {
+                let range: UsageTimeRange = params
+                    .get("range")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or(UsageTimeRange::All);
+                let tz_offset_minutes = params
+                    .get("tzOffsetMinutes")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let snap = self.snapshot().await;
+                let now_ms = now_epoch_ms();
+                let json_str = self
+                    .telemetry
+                    .lock()
+                    .await
+                    .export_telemetry_json(range, tz_offset_minutes, &snap, now_ms)?;
+                Ok(Value::String(json_str))
+            }
+            "clearUsageHistory" => {
+                let current_only = params
+                    .get("currentDeviceOnly")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mac_opt = if current_only {
+                    self.latest_snapshot
+                        .read()
+                        .await
+                        .identity
+                        .as_ref()
+                        .map(|i| i.mac_address.clone())
+                } else {
+                    None
+                };
+                self.telemetry
+                    .lock()
+                    .await
+                    .clear_history(mac_opt.as_deref())?;
+                let snap = self.snapshot().await;
+                self.emit_snapshot(&snap).await;
+                Ok(Value::Null)
+            }
             "exportAnonymizedDiagnostics" => {
                 let txt = if let Some(sess) = self.session.read().await.clone() {
                     sess.export_anonymized_diagnostics().await
@@ -1210,7 +1296,41 @@ impl EngineState {
             }
         });
 
-        // 3. Startup auto-connect
+        // 3. Continuous 30s Telemetry Heartbeat & Sub-Step Battery Forecast Integrator
+        let st_tel = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut hb_ticks: u64 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                hb_ticks = hb_ticks.wrapping_add(1);
+                let snap = st_tel.snapshot().await;
+                if snap.connection_state == ConnectionState::Ready {
+                    let now_ms = now_epoch_ms();
+                    let force = hb_ticks % 2 == 0;
+                    let updated_fc = st_tel
+                        .telemetry
+                        .lock()
+                        .await
+                        .record_snapshot(&snap, now_ms, force);
+                    if force {
+                        let mut next = snap.clone();
+                        next.battery_forecast = updated_fc;
+                        {
+                            let mut guard = st_tel.latest_snapshot.write().await;
+                            *guard = next.clone();
+                        }
+                        if let Ok(val) = serde_json::to_value(&next) {
+                            st_tel.emit_event("state-changed", val);
+                        }
+                    }
+                    if hb_ticks % 2880 == 0 {
+                        st_tel.telemetry.lock().await.prune_old_records(now_ms);
+                    }
+                }
+            }
+        });
+
+        // 4. Startup auto-connect
         let st_auto = Arc::clone(self);
         tokio::spawn(async move {
             let prefs = st_auto.storage.load_preferences();
@@ -1279,7 +1399,12 @@ async fn main() {
         }
     });
 
-    let storage = AppStorage::new(data_dir);
+    let storage = AppStorage::new(data_dir.clone());
+    let telemetry = TelemetryStore::open(&data_dir).unwrap_or_else(|e| {
+        warn!("failed to open telemetry DB in {:?}: {e}; falling back to temp dir", data_dir);
+        TelemetryStore::open(&std::env::temp_dir().join("canopy-audio-telemetry"))
+            .expect("fallback telemetry SQLite open failed")
+    });
     let initial_bs = storage.load_preferences().battery_saver;
     let mut initial_snap = DeviceSnapshot::default();
     initial_snap.battery_saver = initial_bs.clone();
@@ -1287,6 +1412,7 @@ async fn main() {
     let state = Arc::new(EngineState {
         out_tx: out_tx.clone(),
         storage,
+        telemetry: Mutex::new(telemetry),
         session: RwLock::new(None),
         latest_snapshot: RwLock::new(initial_snap),
         ble_watcher: StdMutex::new(None),
