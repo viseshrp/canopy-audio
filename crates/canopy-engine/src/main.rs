@@ -159,6 +159,30 @@ async fn sync_os_media_to_session(sess: &MdrSession) -> bool {
     }
 }
 
+struct TransitionGuard<'a>(&'a AtomicBool);
+
+impl Drop for TransitionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Returns true if a ready hardware snapshot has any Battery-Saver-managed setting moved away
+/// from the minimal-power state (e.g. user re-enabled ANC, Ambient, DSEE, Speak-to-Chat, EQ,
+/// Touch Panel, Voice Guide, or disabled Auto Power Off via UI, Tray, Hotkey, or earcup button).
+fn snapshot_violates_battery_saver(snap: &DeviceSnapshot) -> bool {
+    if snap.connection_state != ConnectionState::Ready {
+        return false;
+    }
+    snap.nc_asm.is_some_and(|m| m != NcAsmMode::Off)
+        || snap.dsee_extreme_enabled == Some(true)
+        || snap.speak_to_chat.as_ref().is_some_and(|s| s.enabled)
+        || snap.eq_preset.is_some_and(|p| p != EqPresetId::Off)
+        || snap.auto_power_off == Some(AutoPowerOffMode::Never)
+        || snap.touch_panel_enabled == Some(true)
+        || snap.voice_guidance.as_ref().is_some_and(|v| v.enabled)
+}
+
 struct EngineState {
     out_tx: mpsc::UnboundedSender<String>,
     storage: AppStorage,
@@ -168,6 +192,7 @@ struct EngineState {
     automation: Mutex<AutomationEngine>,
     battery_saver: RwLock<BatterySaverState>,
     battery_saver_op: Mutex<()>,
+    battery_saver_transitioning: AtomicBool,
     auto_battery_saver_armed: AtomicBool,
 }
 
@@ -178,7 +203,41 @@ impl EngineState {
         }
     }
 
-    async fn emit_snapshot(&self, snap: &DeviceSnapshot) {
+    async fn reconcile_battery_saver_with_hardware(&self, snap: &DeviceSnapshot) {
+        if self.battery_saver_transitioning.load(Ordering::SeqCst) {
+            return;
+        }
+        if !snapshot_violates_battery_saver(snap) {
+            return;
+        }
+        // Guard against stale queued broadcast snapshots emitted mid-activation: confirm
+        // that the active session's live state still violates minimal-power settings.
+        if let Some(sess) = self.session.read().await.clone() {
+            let live = sess.snapshot().await;
+            if !snapshot_violates_battery_saver(&live) {
+                return;
+            }
+        }
+        let current_bs = self.battery_saver.read().await.clone();
+        if !current_bs.enabled {
+            return;
+        }
+        info!("Battery Saver automatically turned off because a managed headphone setting was changed");
+        // Disarm low-battery auto-trigger for the rest of this discharge cycle so we never fight the user
+        self.auto_battery_saver_armed.store(false, Ordering::SeqCst);
+        let next_bs = BatterySaverState {
+            enabled: false,
+            auto_enable_below_percent: current_bs.auto_enable_below_percent,
+            triggered_automatically: false,
+            saved_settings: None,
+        };
+        if let Err(e) = self.persist_battery_saver_state(next_bs).await {
+            warn!("failed to persist Battery Saver auto-exit state: {e}");
+        }
+    }
+
+    async fn emit_snapshot(&self, snap: &DeviceSnapshot) -> DeviceSnapshot {
+        self.reconcile_battery_saver_with_hardware(snap).await;
         let bs = self.battery_saver.read().await.clone();
         let merged = {
             let mut guard = self.latest_snapshot.write().await;
@@ -199,10 +258,10 @@ impl EngineState {
         if let Ok(val) = serde_json::to_value(&merged) {
             self.emit_event("state-changed", val);
         }
+        merged
     }
 
     async fn snapshot(&self) -> DeviceSnapshot {
-        let bs = self.battery_saver.read().await.clone();
         let mut snap = if let Some(sess) = self.session.read().await.clone() {
             let mut s = sess.snapshot().await;
             let cached_guard = self.latest_snapshot.read().await.audio_guard.clone();
@@ -215,7 +274,8 @@ impl EngineState {
         } else {
             self.latest_snapshot.read().await.clone()
         };
-        snap.battery_saver = bs;
+        self.reconcile_battery_saver_with_hardware(&snap).await;
+        snap.battery_saver = self.battery_saver.read().await.clone();
         snap
     }
 
@@ -240,6 +300,9 @@ impl EngineState {
         triggered_automatically: bool,
     ) -> Result<DeviceSnapshot, String> {
         let _op_guard = self.battery_saver_op.lock().await;
+        self.battery_saver_transitioning
+            .store(true, Ordering::SeqCst);
+        let _transition_guard = TransitionGuard(&self.battery_saver_transitioning);
         let sess = self.active_session().await?;
         let current_snap = sess.snapshot().await;
         let current_bs = self.battery_saver.read().await.clone();
@@ -651,8 +714,8 @@ impl EngineState {
                 if sync_os_media_to_session(&sess).await {
                     snap = sess.snapshot().await;
                 }
-                self.emit_snapshot(&snap).await;
-                serde_json::to_value(snap).map_err(|e| e.to_string())
+                let merged = self.emit_snapshot(&snap).await;
+                serde_json::to_value(merged).map_err(|e| e.to_string())
             }
             "setNcAsm" => {
                 let mode: NcAsmMode = serde_json::from_value(
@@ -876,8 +939,8 @@ impl EngineState {
                     .reset_all_to_defaults(confirmed)
                     .await
                     .map_err(|e| e.to_string())?;
-                self.emit_snapshot(&snap).await;
-                serde_json::to_value(snap).map_err(|e| e.to_string())
+                let merged = self.emit_snapshot(&snap).await;
+                serde_json::to_value(merged).map_err(|e| e.to_string())
             }
             "setMusicVolume" => {
                 // Smooth volume: step can be 0..100 (percent) OR 0..31; we normalize cleanly!
@@ -1230,6 +1293,7 @@ async fn main() {
         automation: Mutex::new(AutomationEngine::default()),
         battery_saver: RwLock::new(initial_bs),
         battery_saver_op: Mutex::new(()),
+        battery_saver_transitioning: AtomicBool::new(false),
         auto_battery_saver_armed: AtomicBool::new(true),
     });
 
@@ -1305,4 +1369,76 @@ async fn main() {
     }
 
     state.disconnect().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdr_core::{SpeakToChatSensitivity, SpeakToChatState, SpeakToChatTimeout, VoiceGuidanceState};
+
+    fn minimal_ready_snapshot() -> DeviceSnapshot {
+        DeviceSnapshot {
+            connection_state: ConnectionState::Ready,
+            nc_asm: Some(NcAsmMode::Off),
+            dsee_extreme_enabled: Some(false),
+            speak_to_chat: Some(SpeakToChatState {
+                enabled: false,
+                sensitivity: SpeakToChatSensitivity::Auto,
+                voice_focus: false,
+                timeout: SpeakToChatTimeout::Standard30s,
+            }),
+            eq_preset: Some(EqPresetId::Off),
+            auto_power_off: Some(AutoPowerOffMode::OffWhenRemoved),
+            touch_panel_enabled: Some(false),
+            voice_guidance: Some(VoiceGuidanceState {
+                enabled: false,
+                language_code: 1,
+                language_name: "English".into(),
+                supported_language_codes: vec![1],
+                language_switch_allowed: false,
+            }),
+            ..DeviceSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn test_battery_saver_detects_any_managed_setting_change() {
+        let base = minimal_ready_snapshot();
+        assert!(!snapshot_violates_battery_saver(&base));
+
+        // Non-managed tweaks (e.g. wear detection, custom button) keep Battery Saver on
+        let mut benign = base.clone();
+        benign.wear_detection_enabled = Some(true);
+        benign.custom_button = Some(CustomButtonMode::OsVoiceAssistant);
+        assert!(!snapshot_violates_battery_saver(&benign));
+
+        // Each of the 7 managed settings immediately exits Battery Saver
+        let mut s = base.clone();
+        s.nc_asm = Some(NcAsmMode::AncFull);
+        assert!(snapshot_violates_battery_saver(&s));
+
+        let mut s = base.clone();
+        s.dsee_extreme_enabled = Some(true);
+        assert!(snapshot_violates_battery_saver(&s));
+
+        let mut s = base.clone();
+        s.speak_to_chat.as_mut().unwrap().enabled = true;
+        assert!(snapshot_violates_battery_saver(&s));
+
+        let mut s = base.clone();
+        s.eq_preset = Some(EqPresetId::BassBoost);
+        assert!(snapshot_violates_battery_saver(&s));
+
+        let mut s = base.clone();
+        s.auto_power_off = Some(AutoPowerOffMode::Never);
+        assert!(snapshot_violates_battery_saver(&s));
+
+        let mut s = base.clone();
+        s.touch_panel_enabled = Some(true);
+        assert!(snapshot_violates_battery_saver(&s));
+
+        let mut s = base.clone();
+        s.voice_guidance.as_mut().unwrap().enabled = true;
+        assert!(snapshot_violates_battery_saver(&s));
+    }
 }

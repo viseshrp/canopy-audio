@@ -175,6 +175,24 @@ function createDemoApi(): HeadphoneControlApi {
   ];
 
   const emitState = () => {
+    if (snapshot.batterySaver?.enabled) {
+      const violated =
+        (snapshot.ncAsm !== null && snapshot.ncAsm.kind !== 'off') ||
+        snapshot.dseeExtremeEnabled === true ||
+        snapshot.speakToChat?.enabled === true ||
+        (snapshot.eqPreset !== null && snapshot.eqPreset !== 'off') ||
+        snapshot.autoPowerOff === 'never' ||
+        snapshot.touchPanelEnabled === true ||
+        snapshot.voiceGuidance?.enabled === true;
+      if (violated) {
+        snapshot.batterySaver = {
+          ...snapshot.batterySaver,
+          enabled: false,
+          triggeredAutomatically: false,
+          savedSettings: null,
+        };
+      }
+    }
     const copy = structuredClone(snapshot);
     stateListeners.forEach((fn) => fn(copy));
   };

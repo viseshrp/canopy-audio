@@ -89,7 +89,7 @@ export function SystemPanel({
             </div>
             <p id="battery-saver-desc" className="card-subtitle">
               {bs.enabled
-                ? `Est. ${formatEstHours(estimate.remainingHours)} remaining (~${estimate.maxHours}h full). Turn off to restore your previous ANC, EQ, DSEE, Speak-to-Chat, and sensor settings.`
+                ? `Est. ${formatEstHours(estimate.remainingHours)} remaining (~${estimate.maxHours}h full). Turn off to restore your previous settings, or adjust any managed setting to exit automatically.`
                 : `Est. ${formatEstHours(estimate.remainingHours)} remaining (~${estimate.maxHours}h full). Minimal mode disables high-drain DSP & sensors for up to ~${estimate.saverMaxHours}h without dropping Bluetooth.`}
             </p>
           </div>
