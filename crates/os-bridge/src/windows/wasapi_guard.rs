@@ -8,7 +8,7 @@ use tracing::debug;
 use windows::core::{Interface, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, RPC_E_CHANGED_MODE};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCapture, eRender, AudioSessionStateActive, IAudioClient, IAudioSessionControl2,
     IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
@@ -103,6 +103,73 @@ fn matches_headset(endpoint_name: &str, hint: Option<&str>) -> bool {
         }
     }
     lower.contains("wh-1000") || lower.contains("headset") || lower.contains("hands-free")
+}
+
+/// Return `(audible_processes, active_processes)` (lowercased executable names like `"chrome.exe"`)
+/// currently rendering audio on active Windows WASAPI output endpoints.
+/// Used by SMTC to prefer media players actually outputting sound on this PC over remote-only
+/// sessions such as Spotify Connect playing on another device.
+pub fn active_render_audio_processes() -> (HashSet<String>, HashSet<String>) {
+    let mut audible = HashSet::new();
+    let mut active = HashSet::new();
+    let Some(_com) = ComGuard::enter() else {
+        return (audible, active);
+    };
+
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return (audible, active);
+        };
+
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return (audible, active);
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else {
+                continue;
+            };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+                continue;
+            };
+            let scount = session_enum.GetCount().unwrap_or(0);
+            for j in 0..scount {
+                let Ok(ctl) = session_enum.GetSession(j) else {
+                    continue;
+                };
+                if ctl.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                let pid = ctl2.GetProcessId().unwrap_or(0);
+                if pid == 0 {
+                    continue;
+                }
+                let proc_lower = process_name_for_pid(pid).to_lowercase();
+                if proc_lower.is_empty() {
+                    continue;
+                }
+                active.insert(proc_lower.clone());
+
+                if let Ok(meter) = ctl.cast::<IAudioMeterInformation>() {
+                    if let Ok(peak) = meter.GetPeakValue() {
+                        if peak > 0.0001 {
+                            audible.insert(proc_lower);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (audible, active)
 }
 
 /// Inspect live Windows WASAPI render & capture endpoints for A2DP stereo vs HFP mono degradation.
