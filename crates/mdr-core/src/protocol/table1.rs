@@ -161,6 +161,10 @@ pub fn tx_set_ncasm_param(mode: NcAsmMode) -> Vec<u8> {
     tx_set_ncasm_param_with_effect(mode, false)
 }
 
+pub fn tx_get_opt_status() -> Vec<u8> {
+    vec![0x82, 0x01]
+}
+
 pub fn tx_get_opt_param() -> Vec<u8> {
     vec![0x86, 0x01]
 }

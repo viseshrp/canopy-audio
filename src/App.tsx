@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bluetooth, Headphones, RefreshCw, ShieldAlert } from 'lucide-react';
 import type {
   AppPreferences,
@@ -79,12 +79,19 @@ export function App() {
   const [diagnostics, setDiagnostics] = useState<ProtocolDiagnosticEntry[]>([]);
   const [activeDialog, setActiveDialog] = useState<GuardedDialogKind>(null);
   const [busy, setBusy] = useState(false);
+  const [syncVersion, setSyncVersion] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [politeMsg, setPoliteMsg] = useState('');
   const [assertiveMsg, setAssertiveMsg] = useState('');
+  const actionSeqRef = useRef(0);
 
   const isReady = snapshot.connectionState === 'ready';
   const demoMode = isDemoModeRequested();
+
+  const applyConfirmedSnapshot = useCallback((next: DeviceSnapshot) => {
+    setSnapshot(next);
+    setSyncVersion((v) => v + 1);
+  }, []);
 
   const announce = useCallback((msg: string, urgent = false) => {
     if (urgent) {
@@ -97,15 +104,9 @@ export function App() {
   }, []);
 
   const runAction = useCallback(
-    async (
-      fn: () => Promise<void>,
-      successNotice?: string,
-      optimisticPatch?: (prev: DeviceSnapshot) => DeviceSnapshot,
-    ) => {
+    async (fn: () => Promise<void>, successNotice?: string) => {
+      const seq = ++actionSeqRef.current;
       setErrorBanner(null);
-      if (optimisticPatch) {
-        setSnapshot((prev) => optimisticPatch(prev));
-      }
       try {
         await fn();
         if (successNotice) announce(successNotice);
@@ -113,10 +114,18 @@ export function App() {
         const msg = err instanceof Error ? err.message : String(err);
         setErrorBanner(msg);
         announce(msg, true);
-        void headphoneApi.getSnapshot().then(setSnapshot).catch(() => {});
+      } finally {
+        if (actionSeqRef.current === seq) {
+          try {
+            const confirmed = await headphoneApi.getSnapshot();
+            applyConfirmedSnapshot(confirmed);
+          } catch {
+            // ignore if disconnected mid-flight
+          }
+        }
       }
     },
-    [announce],
+    [announce, applyConfirmedSnapshot],
   );
 
   const scanDevices = useCallback(async () => {
@@ -190,7 +199,7 @@ export function App() {
       }
     })();
 
-    const unsubState = headphoneApi.onStateChanged((next) => setSnapshot(next));
+    const unsubState = headphoneApi.onStateChanged((next) => applyConfirmedSnapshot(next));
     const unsubHfp = headphoneApi.onHfpDegradationDetected((guard) => {
       setSnapshot((prev) => ({ ...prev, audioGuard: guard }));
       if (guard.activeProfile === 'hfp_handsfree' && guard.hfpActiveCaptureProcesses.length > 0) {
@@ -208,7 +217,7 @@ export function App() {
       unsubHfp();
       unsubDiag();
     };
-  }, [announce, scanDevices]);
+  }, [announce, applyConfirmedSnapshot, scanDevices]);
 
   const persistPreferences = async (next: AppPreferences) => {
     setPreferences(next);
@@ -463,27 +472,22 @@ export function App() {
             <div id="panel-sound" role="tabpanel" aria-labelledby="tab-sound">
               <SoundPanel
                 snapshot={snapshot}
+                syncVersion={syncVersion}
                 disabled={!isReady}
                 onSetNcAsm={(mode) =>
                   void runAction(
                     () => headphoneApi.setNcAsm(mode),
                     `Ambient mode set to ${mode.kind}`,
-                    (prev) => ({ ...prev, ncAsm: mode }),
                   )
                 }
                 onSetDseeExtreme={(enabled) =>
                   void runAction(
                     () => headphoneApi.setDseeExtreme(enabled),
                     `DSEE Extreme ${enabled ? 'enabled' : 'disabled'}`,
-                    (prev) => ({ ...prev, dseeExtremeEnabled: enabled }),
                   )
                 }
                 onSetConnectionQuality={(mode) =>
-                  void runAction(
-                    () => headphoneApi.setConnectionQuality(mode),
-                    undefined,
-                    (prev) => ({ ...prev, connectionQuality: mode }),
-                  )
+                  void runAction(() => headphoneApi.setConnectionQuality(mode))
                 }
                 onRequestStartOptimizer={() => setActiveDialog({ kind: 'optimizer' })}
                 onCancelOptimizer={() =>
@@ -503,6 +507,7 @@ export function App() {
               <EqualizerStudio
                 preset={snapshot.eqPreset}
                 bands={snapshot.eqBands}
+                syncVersion={syncVersion}
                 disabled={!isReady}
                 advancedMode={preferences.advancedMode}
                 localProfiles={localProfiles}
@@ -510,14 +515,12 @@ export function App() {
                   void runAction(
                     () => headphoneApi.setEqPreset(preset),
                     `Equalizer set to ${preset}`,
-                    (prev) => ({ ...prev, eqPreset: preset }),
                   )
                 }
                 onApplyCustomBands={(slot, bands) =>
                   void runAction(
                     () => headphoneApi.setEqCustomBands(slot, bands),
                     `Custom equalizer applied to ${slot}`,
-                    (prev) => ({ ...prev, eqPreset: slot, eqBands: bands }),
                   )
                 }
                 onSaveLocalProfile={(profile) =>
@@ -549,65 +552,25 @@ export function App() {
                   void runAction(
                     () => headphoneApi.setSpeakToChatEnabled(enabled),
                     `Speak-to-Chat ${enabled ? 'enabled' : 'disabled'}`,
-                    (prev) => ({
-                      ...prev,
-                      speakToChat: prev.speakToChat
-                        ? { ...prev.speakToChat, enabled }
-                        : { enabled, sensitivity: 'auto', voiceFocus: false, timeout: 'standard_30s' },
-                    }),
                   )
                 }
                 onSetSpeakToChatConfig={(cfg) =>
-                  void runAction(
-                    () => headphoneApi.setSpeakToChatConfig(cfg),
-                    undefined,
-                    (prev) => ({
-                      ...prev,
-                      speakToChat: prev.speakToChat
-                        ? { ...prev.speakToChat, ...cfg }
-                        : { enabled: false, ...cfg },
-                    }),
-                  )
+                  void runAction(() => headphoneApi.setSpeakToChatConfig(cfg))
                 }
                 onSetTouchPanel={(enabled) =>
-                  void runAction(
-                    () => headphoneApi.setTouchPanelEnabled(enabled),
-                    undefined,
-                    (prev) => ({ ...prev, touchPanelEnabled: enabled }),
-                  )
+                  void runAction(() => headphoneApi.setTouchPanelEnabled(enabled))
                 }
                 onSetWearDetection={(enabled) =>
-                  void runAction(
-                    () => headphoneApi.setWearDetectionEnabled(enabled),
-                    undefined,
-                    (prev) => ({ ...prev, wearDetectionEnabled: enabled }),
-                  )
+                  void runAction(() => headphoneApi.setWearDetectionEnabled(enabled))
                 }
                 onSetAutoPowerOff={(mode) =>
-                  void runAction(
-                    () => headphoneApi.setAutoPowerOff(mode),
-                    undefined,
-                    (prev) => ({ ...prev, autoPowerOff: mode }),
-                  )
+                  void runAction(() => headphoneApi.setAutoPowerOff(mode))
                 }
                 onSetCustomButton={(mode) =>
-                  void runAction(
-                    () => headphoneApi.setCustomButton(mode),
-                    undefined,
-                    (prev) => ({ ...prev, customButton: mode }),
-                  )
+                  void runAction(() => headphoneApi.setCustomButton(mode))
                 }
                 onSetVoiceGuidance={(enabled) =>
-                  void runAction(
-                    () => headphoneApi.setVoiceGuidanceEnabled(enabled),
-                    undefined,
-                    (prev) => ({
-                      ...prev,
-                      voiceGuidance: prev.voiceGuidance
-                        ? { ...prev.voiceGuidance, enabled }
-                        : prev.voiceGuidance,
-                    }),
-                  )
+                  void runAction(() => headphoneApi.setVoiceGuidanceEnabled(enabled))
                 }
                 onRequestMultipointToggle={(targetEnabled) =>
                   setActiveDialog({ kind: 'multipoint', targetEnabled })
@@ -683,14 +646,6 @@ export function App() {
               void runAction(
                 () => headphoneApi.sendPlaybackControl(op),
                 `Playback: ${op}`,
-                op === 'play' || op === 'pause'
-                  ? (prev) => ({
-                      ...prev,
-                      playback: prev.playback
-                        ? { ...prev.playback, isPlaying: op === 'play' }
-                        : prev.playback,
-                    })
-                  : undefined,
               )
             }
             onVolumeChange={(percent) => {

@@ -62,11 +62,22 @@ impl EngineState {
     }
 
     async fn emit_snapshot(&self, snap: &DeviceSnapshot) {
-        {
+        let merged = {
             let mut guard = self.latest_snapshot.write().await;
-            *guard = snap.clone();
-        }
-        if let Ok(val) = serde_json::to_value(snap) {
+            let mut next = snap.clone();
+            if next.audio_guard.a2dp_endpoint_name.is_none()
+                && guard.audio_guard.a2dp_endpoint_name.is_some()
+            {
+                next.audio_guard = guard.audio_guard.clone();
+            } else if next.audio_guard.system_volume_percent.is_none()
+                && guard.audio_guard.system_volume_percent.is_some()
+            {
+                next.audio_guard.system_volume_percent = guard.audio_guard.system_volume_percent;
+            }
+            *guard = next.clone();
+            next
+        };
+        if let Ok(val) = serde_json::to_value(&merged) {
             self.emit_event("state-changed", val);
         }
     }
@@ -128,19 +139,34 @@ impl EngineState {
         }
 
         let st_state = Arc::clone(self);
+        let sess_state = session.clone();
         let mut state_rx = session.subscribe_state();
         tokio::spawn(async move {
-            while let Ok(snap) = state_rx.recv().await {
-                st_state.emit_snapshot(&snap).await;
+            loop {
+                match state_rx.recv().await {
+                    Ok(snap) => st_state.emit_snapshot(&snap).await,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!("state broadcast lagged by {skipped} frames; resyncing latest hardware snapshot");
+                        let latest = sess_state.snapshot().await;
+                        st_state.emit_snapshot(&latest).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
 
         let st_diag = Arc::clone(self);
         let mut diag_rx = session.subscribe_diagnostics();
         tokio::spawn(async move {
-            while let Ok(entry) = diag_rx.recv().await {
-                if let Ok(val) = serde_json::to_value(&entry) {
-                    st_diag.emit_event("protocol-diagnostic", val);
+            loop {
+                match diag_rx.recv().await {
+                    Ok(entry) => {
+                        if let Ok(val) = serde_json::to_value(&entry) {
+                            st_diag.emit_event("protocol-diagnostic", val);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -846,7 +872,35 @@ async fn main() {
         };
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            let resp = match st.dispatch(&req.method, req.params).await {
+            let is_setting_write = matches!(
+                req.method.as_str(),
+                "setNcAsm"
+                    | "cycleNcAsm"
+                    | "toggleSpeakToChat"
+                    | "setEqPreset"
+                    | "setEqCustomBands"
+                    | "setDseeExtreme"
+                    | "setConnectionQuality"
+                    | "startNcOptimizer"
+                    | "cancelNcOptimizer"
+                    | "setSpeakToChatEnabled"
+                    | "setSpeakToChatConfig"
+                    | "setTouchPanelEnabled"
+                    | "setWearDetectionEnabled"
+                    | "setAutoPowerOff"
+                    | "setCustomButton"
+                    | "setVoiceGuidanceEnabled"
+                    | "setMultipointEnabled"
+                    | "setPairingMode"
+            );
+            let outcome = st.dispatch(&req.method, req.params).await;
+            // Always emit the confirmed hardware snapshot before replying to any setting write
+            // (whether accepted or rejected) so the UI immediately reflects true headphone state.
+            if is_setting_write {
+                let confirmed = st.snapshot().await;
+                st.emit_snapshot(&confirmed).await;
+            }
+            let resp = match outcome {
                 Ok(result) => RpcResponse {
                     id: req.id,
                     ok: true,

@@ -6,6 +6,7 @@ import { EQ_BANDS_META, EQ_PRESETS, isEditablePreset } from '../services/eqPrese
 interface EqualizerStudioProps {
   preset: EqPresetId | null;
   bands: EqBands | null;
+  syncVersion: number;
   disabled: boolean;
   advancedMode: boolean;
   localProfiles: LocalEqProfile[];
@@ -57,6 +58,7 @@ function buildSmoothCurvePath(values: number[], width: number, height: number): 
 export function EqualizerStudio({
   preset,
   bands,
+  syncVersion,
   disabled,
   advancedMode,
   localProfiles,
@@ -72,7 +74,6 @@ export function EqualizerStudio({
   const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isDraggingFaderRef = useRef(false);
-  const lastFaderEditRef = useRef(0);
 
   const bClearBass = bands?.clearBass;
   const bHz400 = bands?.hz400;
@@ -93,7 +94,6 @@ export function EqualizerStudio({
       return;
     }
     if (isDraggingFaderRef.current) return;
-    if (Date.now() - lastFaderEditRef.current < 800) return;
     setDraftBands({
       clearBass: bClearBass,
       hz400: bHz400,
@@ -103,13 +103,12 @@ export function EqualizerStudio({
       hz16000: bHz16000,
     });
     setDirty(false);
-  }, [bClearBass, bHz400, bHz1000, bHz2500, bHz6300, bHz16000, preset]);
+  }, [bClearBass, bHz400, bHz1000, bHz2500, bHz6300, bHz16000, preset, syncVersion]);
 
   useEffect(() => {
     const onRelease = () => {
       if (!isDraggingFaderRef.current) return;
       isDraggingFaderRef.current = false;
-      lastFaderEditRef.current = Date.now();
     };
     window.addEventListener('pointerup', onRelease);
     window.addEventListener('pointercancel', onRelease);
@@ -294,10 +293,7 @@ export function EqualizerStudio({
             className={`preset-chip ${item.editable ? 'custom-slot' : ''}`}
             disabled={disabled}
             aria-pressed={preset === item.id}
-            onClick={() => {
-              lastFaderEditRef.current = 0;
-              onSelectPreset(item.id);
-            }}
+            onClick={() => onSelectPreset(item.id)}
           >
             {item.label}
           </button>
@@ -326,22 +322,18 @@ export function EqualizerStudio({
                 aria-label={`${band.label} level`}
                 onPointerDown={() => {
                   isDraggingFaderRef.current = true;
-                  lastFaderEditRef.current = Date.now();
                 }}
                 onChange={(e) => {
-                  lastFaderEditRef.current = Date.now();
                   handleSliderChange(band.key, Number(e.currentTarget.value));
                 }}
                 onPointerUp={(e) => {
                   isDraggingFaderRef.current = false;
-                  lastFaderEditRef.current = Date.now();
                   const next = { ...draftBands, [band.key]: Number(e.currentTarget.value) };
                   setDraftBands(next);
                   setDirty(false);
                   onApplyCustomBands(activeSlot, next);
                 }}
                 onKeyUp={(e) => {
-                  lastFaderEditRef.current = Date.now();
                   const next = { ...draftBands, [band.key]: Number(e.currentTarget.value) };
                   setDraftBands(next);
                   setDirty(false);

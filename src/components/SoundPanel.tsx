@@ -4,6 +4,7 @@ import type { ConnectionQualityMode, DeviceSnapshot, NcAsmMode } from '../shared
 
 interface SoundPanelProps {
   snapshot: DeviceSnapshot;
+  syncVersion: number;
   disabled: boolean;
   onSetNcAsm: (mode: NcAsmMode) => void;
   onSetDseeExtreme: (enabled: boolean) => void;
@@ -14,6 +15,7 @@ interface SoundPanelProps {
 
 export function SoundPanel({
   snapshot,
+  syncVersion,
   disabled,
   onSetNcAsm,
   onSetDseeExtreme,
@@ -31,29 +33,25 @@ export function SoundPanel({
   );
   const ambientTimerRef = useRef<number | null>(null);
   const isDraggingAmbientRef = useRef(false);
-  const lastAmbientEditRef = useRef(0);
   const lastAmbientSentRef = useRef<number | null>(null);
 
   const extAmbientLevel = ncAsm?.kind === 'ambient' ? ncAsm.level : null;
   const extFocusVoice = ncAsm?.kind === 'ambient' ? ncAsm.focusOnVoice : null;
 
   useEffect(() => {
-    if (extAmbientLevel !== null) {
-      if (!isDraggingAmbientRef.current && Date.now() - lastAmbientEditRef.current >= 750) {
-        setAmbientLevel(extAmbientLevel);
-        lastAmbientSentRef.current = extAmbientLevel;
-      }
+    if (extAmbientLevel !== null && !isDraggingAmbientRef.current) {
+      setAmbientLevel(extAmbientLevel);
+      lastAmbientSentRef.current = extAmbientLevel;
     }
     if (extFocusVoice !== null) {
       setFocusOnVoice(extFocusVoice);
     }
-  }, [extAmbientLevel, extFocusVoice]);
+  }, [extAmbientLevel, extFocusVoice, syncVersion]);
 
   useEffect(() => {
     const onRelease = () => {
       if (!isDraggingAmbientRef.current) return;
       isDraggingAmbientRef.current = false;
-      lastAmbientEditRef.current = Date.now();
     };
     window.addEventListener('pointerup', onRelease);
     window.addEventListener('pointercancel', onRelease);
@@ -188,21 +186,17 @@ export function SoundPanel({
               style={ambientSliderStyle}
               onPointerDown={() => {
                 isDraggingAmbientRef.current = true;
-                lastAmbientEditRef.current = Date.now();
               }}
               onChange={(e) => {
                 const lvl = Number(e.currentTarget.value);
-                lastAmbientEditRef.current = Date.now();
                 setAmbientLevel(lvl);
                 commitAmbientLevel(lvl, focusOnVoice, false);
               }}
               onPointerUp={(e) => {
                 isDraggingAmbientRef.current = false;
-                lastAmbientEditRef.current = Date.now();
                 commitAmbientLevel(Number(e.currentTarget.value), focusOnVoice, true);
               }}
               onKeyUp={(e) => {
-                lastAmbientEditRef.current = Date.now();
                 commitAmbientLevel(Number(e.currentTarget.value), focusOnVoice, true);
               }}
             />
@@ -226,7 +220,6 @@ export function SoundPanel({
                 checked={focusOnVoice}
                 onChange={(e) => {
                   const next = e.currentTarget.checked;
-                  setFocusOnVoice(next);
                   onSetNcAsm({ kind: 'ambient', level: ambientLevel, focusOnVoice: next });
                 }}
               />

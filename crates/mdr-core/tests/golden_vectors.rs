@@ -468,8 +468,23 @@ async fn test_reset_all_to_defaults_sends_all_factory_frames() {
                     (DATA_TYPE_MDR_T1, [0xE6, 0x01]) => {
                         Some((DATA_TYPE_MDR_T1, vec![0xE7, 0x01, 0x00, 0x00]))
                     }
+                    (DATA_TYPE_MDR_T1, [0xE6, 0x02]) => {
+                        Some((DATA_TYPE_MDR_T1, vec![0xE7, 0x02, 0x00, 0x00]))
+                    }
                     (DATA_TYPE_MDR_T1, [0xF8, sub, m, val, ..]) => {
                         Some((DATA_TYPE_MDR_T1, vec![0xF9, *sub, *m, *val]))
+                    }
+                    (DATA_TYPE_MDR_T1, [0xF6, 0x03]) => {
+                        Some((DATA_TYPE_MDR_T1, vec![0xF7, 0x03, 0x00, 0x01]))
+                    }
+                    (DATA_TYPE_MDR_T1, [0xF6, 0x04]) => {
+                        Some((DATA_TYPE_MDR_T1, vec![0xF7, 0x04, 0x01, 0x10, 0x00]))
+                    }
+                    (DATA_TYPE_MDR_T1, [0xF6, 0x05]) => {
+                        Some((DATA_TYPE_MDR_T1, vec![0xF7, 0x05, 0x00, 0x00]))
+                    }
+                    (DATA_TYPE_MDR_T1, [0xFA, 0x05]) => {
+                        Some((DATA_TYPE_MDR_T1, vec![0xFB, 0x05, 0x00, 0x00, 0x00, 0x01]))
                     }
                     (DATA_TYPE_MDR_T1, [0xFC, 0x05, 0x00, a, b, c]) => {
                         Some((DATA_TYPE_MDR_T1, vec![0xFD, 0x05, 0x00, *a, *b, *c]))
@@ -477,11 +492,17 @@ async fn test_reset_all_to_defaults_sends_all_factory_frames() {
                     (DATA_TYPE_MDR_T1, [0xD8, sub, 0x01, val]) => {
                         Some((DATA_TYPE_MDR_T1, vec![0xD9, *sub, 0x01, *val]))
                     }
+                    (DATA_TYPE_MDR_T1, [0xD6, 0xD1]) => {
+                        Some((DATA_TYPE_MDR_T1, vec![0xD7, 0xD1, 0x01, 0x01]))
+                    }
                     (DATA_TYPE_MDR_T1, [0xF6, 0x06]) => {
                         Some((DATA_TYPE_MDR_T1, vec![0xF7, 0x06, 0x01, 0x00]))
                     }
                     (DATA_TYPE_MDR_T2, [0x48, 0x01, 0x01, val]) => {
                         Some((DATA_TYPE_MDR_T2, vec![0x49, 0x01, 0x01, *val]))
+                    }
+                    (DATA_TYPE_MDR_T2, [0x46, 0x01, 0x01]) => {
+                        Some((DATA_TYPE_MDR_T2, vec![0x47, 0x01, 0x01, 0x01]))
                     }
                     (DATA_TYPE_MDR_T1, [0x00, 0x00]) => {
                         Some((DATA_TYPE_MDR_T1, vec![0x01, 0x00, 0x70, 0x00]))
@@ -510,7 +531,7 @@ async fn test_reset_all_to_defaults_sends_all_factory_frames() {
     // Must fail without explicit confirmation
     assert!(session.reset_all_to_defaults(false).await.is_err());
 
-    // Call individual setters via reset_all_to_defaults(true) — close immediately after checking frames
+    // Call individual setters via reset_all_to_defaults(true) â€” close immediately after checking frames
     let reset_fut = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         session.reset_all_to_defaults(true),
@@ -778,6 +799,118 @@ async fn test_pairing_mode_4byte_readback_and_alert_auto_confirm() {
     assert!(sent.contains(&(DATA_TYPE_MDR_T2, vec![0x34, 0x01, 0x01, 0x00])));
     assert!(sent.contains(&(DATA_TYPE_MDR_T2, vec![0x34, 0x01, 0x00, 0x00])));
     assert!(sent.contains(&(DATA_TYPE_MDR_T1, vec![0x98, 0x01, 0x01, 0x01])));
+
+    session.disconnect().await;
+    drop(session);
+    sim.abort();
+}
+
+#[tokio::test]
+async fn test_setters_always_readback_and_reject_hardware_mismatch() {
+    let (host_to_dev_tx, mut host_to_dev_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (dev_to_host_tx, dev_to_host_rx) = mpsc::channel::<Vec<u8>>(64);
+
+    // Simulated headset that accepts Speak-to-Chat High/30s, but rejects Alexa on CUSTOM button
+    // and rejects DSEE Extreme enable (keeping real hardware state = Ambient / DSEE Off).
+    let sim = tokio::spawn(async move {
+        let mut dev_seq: u8 = 0;
+        let mut stc_cfg = [0x00u8, 0x00u8, 0x01u8]; // Auto, vf=false, 30s
+        let mut deframer = FrameStreamDecoder::new();
+
+        while let Some(bytes) = host_to_dev_rx.recv().await {
+            for res in deframer.push(&bytes) {
+                let frame = res.expect("valid host frame");
+                if frame.data_type == DATA_TYPE_ACK {
+                    continue;
+                }
+                let _ = dev_to_host_tx
+                    .send(encode_ack(1 - (frame.seq & 0x01)))
+                    .await;
+
+                let reply: Option<Vec<u8>> = match (frame.data_type, frame.payload.as_slice()) {
+                    // Accept STC config except Manual timeout (simulate firmware clamping/ignoring Manual)
+                    (DATA_TYPE_MDR_T1, [0xFC, 0x05, 0x00, s, vf, t]) => {
+                        if *t != 0x03 {
+                            stc_cfg = [*s, *vf, *t];
+                            Some(vec![0xFD, 0x05, 0x00, stc_cfg[0], stc_cfg[1], stc_cfg[2]])
+                        } else {
+                            None // silently ignored by hardware
+                        }
+                    }
+                    (DATA_TYPE_MDR_T1, [0xFA, 0x05]) => {
+                        Some(vec![0xFB, 0x05, 0x00, stc_cfg[0], stc_cfg[1], stc_cfg[2]])
+                    }
+                    // Reject Alexa (0x32) on CUSTOM button â€” stays on AmbientSoundControl (0x00)
+                    (DATA_TYPE_MDR_T1, [0xF8, 0x06, 0x01, _]) => None,
+                    (DATA_TYPE_MDR_T1, [0xF6, 0x06]) => Some(vec![0xF7, 0x06, 0x01, 0x00]),
+                    // Reject DSEE enable â€” stays Off (0x00)
+                    (DATA_TYPE_MDR_T1, [0xE8, 0x02, 0x00, _]) => None,
+                    (DATA_TYPE_MDR_T1, [0xE6, 0x02]) => Some(vec![0xE7, 0x02, 0x00, 0x00]),
+                    _ => None,
+                };
+                if let Some(payload) = reply {
+                    let f = encode_frame(DATA_TYPE_MDR_T1, dev_seq, &payload);
+                    dev_seq ^= 1;
+                    let _ = dev_to_host_tx.send(f).await;
+                }
+            }
+        }
+    });
+
+    let session = MdrSession::spawn(
+        TransportEndpoint {
+            peer_mac: "00:11:22:33:44:55".into(),
+            tx: host_to_dev_tx,
+            rx: dev_to_host_rx,
+            close_fn: None,
+        },
+        None,
+    );
+
+    // 1. Accepted Speak-to-Chat config succeeds after FA 05 -> FB 05 readback
+    session
+        .set_speak_to_chat_config(SpeakToChatConfig {
+            sensitivity: SpeakToChatSensitivity::High,
+            voice_focus: true,
+            timeout: SpeakToChatTimeout::Long60s,
+        })
+        .await
+        .unwrap();
+    let stc = session.snapshot().await.speak_to_chat.unwrap();
+    assert_eq!(stc.sensitivity, SpeakToChatSensitivity::High);
+    assert!(stc.voice_focus);
+    assert_eq!(stc.timeout, SpeakToChatTimeout::Long60s);
+
+    // 2. Rejected Speak-to-Chat config returns Err AND snapshot stays at real hardware state (Long60s)
+    let err = session
+        .set_speak_to_chat_config(SpeakToChatConfig {
+            sensitivity: SpeakToChatSensitivity::Low,
+            voice_focus: false,
+            timeout: SpeakToChatTimeout::Manual,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Speak-to-Chat"));
+    let stc_after = session.snapshot().await.speak_to_chat.unwrap();
+    assert_eq!(stc_after.sensitivity, SpeakToChatSensitivity::High);
+    assert!(stc_after.voice_focus);
+    assert_eq!(stc_after.timeout, SpeakToChatTimeout::Long60s);
+
+    // 3. Rejected CUSTOM button returns Err AND snapshot reflects real AmbientSoundControl
+    let btn_err = session
+        .set_custom_button(CustomButtonMode::AmazonAlexa)
+        .await
+        .unwrap_err();
+    assert!(btn_err.to_string().contains("CUSTOM button"));
+    assert_eq!(
+        session.snapshot().await.custom_button,
+        Some(CustomButtonMode::AmbientSoundControl)
+    );
+
+    // 4. Rejected DSEE Extreme returns Err AND snapshot stays false
+    let dsee_err = session.set_dsee_extreme(true).await.unwrap_err();
+    assert!(dsee_err.to_string().contains("DSEE Extreme"));
+    assert_eq!(session.snapshot().await.dsee_extreme_enabled, Some(false));
 
     session.disconnect().await;
     drop(session);

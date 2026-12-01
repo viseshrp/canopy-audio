@@ -151,6 +151,12 @@ impl MdrSession {
         let _ = self.inner.state_tx.send(snap);
     }
 
+    async fn broadcast_snapshot(&self) -> DeviceSnapshot {
+        let snap = self.inner.snapshot.read().await.clone();
+        let _ = self.inner.state_tx.send(snap.clone());
+        snap
+    }
+
     pub async fn disconnect(&self) {
         self.inner.shutdown.notify_waiters();
         if let Some(ref close_fn) = self.inner.close_fn {
@@ -821,6 +827,13 @@ impl MdrSession {
             Some(0x02),
         )
         .await;
+        self.best_effort_request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_opt_status(),
+            0x83,
+            Some(0x01),
+        )
+        .await;
         self.best_effort_request(DATA_TYPE_MDR_T1, &table1::tx_get_opt_param(), 0x87, Some(0x01))
             .await;
         self.best_effort_request(
@@ -965,21 +978,42 @@ impl MdrSession {
 
     // ========================================================================
     // High-Level Control Commands (Every feature from HeadphoneControlApi)
+    // Every setting command performs:
+    //   1) Reliable SET write (+ brief NTFY wait)
+    //   2) Mandatory hardware GET readback
+    //   3) Verification that confirmed hardware state matches requested value
+    //   4) Broadcast of exact confirmed hardware snapshot (never fake optimistic state)
     // ========================================================================
 
     pub async fn set_nc_asm(&self, mode: NcAsmMode) -> Result<(), SessionError> {
+        let expected = match mode {
+            NcAsmMode::Ambient {
+                level,
+                focus_on_voice,
+            } => NcAsmMode::Ambient {
+                level: level.clamp(1, 20),
+                focus_on_voice,
+            },
+            other => other,
+        };
         let was_off = matches!(self.inner.snapshot.read().await.nc_asm, Some(NcAsmMode::Off));
-        let tx = table1::tx_set_ncasm_param_with_effect(mode, was_off);
+        let tx = table1::tx_set_ncasm_param_with_effect(expected, was_off);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T1, &tx, 0x69, Some(0x02))
             .await?;
-        let _ = self
-            .request(
-                DATA_TYPE_MDR_T1,
-                &table1::tx_get_ncasm_param(),
-                0x67,
-                Some(0x02),
-            )
-            .await;
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_ncasm_param(),
+            0x67,
+            Some(0x02),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        if snap.nc_asm != Some(expected) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones kept Ambient Sound mode as {:?} instead of {:?}",
+                snap.nc_asm, expected
+            )));
+        }
         Ok(())
     }
 
@@ -987,9 +1021,15 @@ impl MdrSession {
         let tx = table1::tx_set_eq_preset(preset);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T1, &tx, 0x59, Some(0x01))
             .await?;
-        let _ = self
-            .request(DATA_TYPE_MDR_T1, &table1::tx_get_eq_param(), 0x57, Some(0x01))
-            .await;
+        self.request(DATA_TYPE_MDR_T1, &table1::tx_get_eq_param(), 0x57, Some(0x01))
+            .await?;
+        let snap = self.broadcast_snapshot().await;
+        if snap.eq_preset != Some(preset) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones kept Equalizer preset as {:?} instead of {:?}",
+                snap.eq_preset, preset
+            )));
+        }
         Ok(())
     }
 
@@ -1011,6 +1051,18 @@ impl MdrSession {
         // Step 3: Readback 56 01 to confirm persisted bands and update snapshot
         self.request(DATA_TYPE_MDR_T1, &table1::tx_get_eq_param(), 0x57, Some(0x01))
             .await?;
+        let snap = self.broadcast_snapshot().await;
+        let expected_preset = match slot {
+            CustomEqSlot::Manual => EqPresetId::Manual,
+            CustomEqSlot::Custom1 => EqPresetId::Custom1,
+            CustomEqSlot::Custom2 => EqPresetId::Custom2,
+        };
+        if snap.eq_preset != Some(expected_preset) || snap.eq_bands != Some(bands) {
+            return Err(SessionError::Protocol(
+                "Headphones did not apply the requested custom equalizer curve; synced back to hardware EQ."
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1018,8 +1070,21 @@ impl MdrSession {
         let tx = table1::tx_set_dsee_extreme(enabled);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T1, &tx, 0xE9, Some(0x02))
             .await?;
-        self.update_external_telemetry(|s| s.dsee_extreme_enabled = Some(enabled))
-            .await;
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_audio_param(0x02),
+            0xE7,
+            Some(0x02),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        if snap.dsee_extreme_enabled != Some(enabled) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones kept DSEE Extreme {} instead of {}",
+                if snap.dsee_extreme_enabled.unwrap_or(false) { "on" } else { "off" },
+                if enabled { "on" } else { "off" }
+            )));
+        }
         Ok(())
     }
 
@@ -1029,7 +1094,7 @@ impl MdrSession {
     ) -> Result<(), SessionError> {
         self.arm_alert_accept();
         let tx = table1::tx_set_connection_quality(mode);
-        let _ = self
+        match self
             .request_with_timeout(
                 DATA_TYPE_MDR_T1,
                 &tx,
@@ -1037,37 +1102,65 @@ impl MdrSession {
                 Some(0x01),
                 Duration::from_millis(1200),
             )
-            .await;
-        let _ = self
-            .request(
-                DATA_TYPE_MDR_T1,
-                &table1::tx_get_audio_param(0x01),
-                0xE7,
-                Some(0x01),
-            )
-            .await;
+            .await
+        {
+            Ok(_) | Err(SessionError::ReplyTimeout { .. }) => {}
+            Err(err) => return Err(err),
+        }
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_audio_param(0x01),
+            0xE7,
+            Some(0x01),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        if snap.connection_quality != Some(mode) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones kept Connection Quality as {:?} instead of {:?}",
+                snap.connection_quality, mode
+            )));
+        }
         Ok(())
     }
 
     pub async fn start_nc_optimizer(&self) -> Result<(), SessionError> {
-        self.send_reliable(DATA_TYPE_MDR_T1, &table1::tx_set_opt_status(true))
-            .await?;
-        self.update_external_telemetry(|s| {
-            let opt = s.optimizer.get_or_insert_with(OptimizerState::default);
-            opt.running = true;
-        })
-        .await;
+        self.set_and_await_ntfy(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_set_opt_status(true),
+            0x85,
+            Some(0x01),
+        )
+        .await?;
+        let _ = self
+            .request(
+                DATA_TYPE_MDR_T1,
+                &table1::tx_get_opt_status(),
+                0x83,
+                Some(0x01),
+            )
+            .await;
+        let _ = self.broadcast_snapshot().await;
         Ok(())
     }
 
     pub async fn cancel_nc_optimizer(&self) -> Result<(), SessionError> {
-        self.send_reliable(DATA_TYPE_MDR_T1, &table1::tx_set_opt_status(false))
-            .await?;
-        self.update_external_telemetry(|s| {
-            let opt = s.optimizer.get_or_insert_with(OptimizerState::default);
-            opt.running = false;
-        })
-        .await;
+        self.set_and_await_ntfy(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_set_opt_status(false),
+            0x85,
+            Some(0x01),
+        )
+        .await?;
+        let _ = self
+            .request(
+                DATA_TYPE_MDR_T1,
+                &table1::tx_get_opt_status(),
+                0x83,
+                Some(0x01),
+            )
+            .await;
+        let _ = self.broadcast_snapshot().await;
         Ok(())
     }
 
@@ -1075,16 +1168,22 @@ impl MdrSession {
         let tx = table1::tx_set_speak_to_chat_enabled(enabled);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T1, &tx, 0xF9, Some(0x05))
             .await?;
-        self.update_external_telemetry(|s| {
-            let stc = s.speak_to_chat.get_or_insert_with(|| SpeakToChatState {
-                enabled,
-                sensitivity: SpeakToChatSensitivity::Auto,
-                voice_focus: false,
-                timeout: SpeakToChatTimeout::Standard30s,
-            });
-            stc.enabled = enabled;
-        })
-        .await;
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_system_param(0x05),
+            0xF7,
+            Some(0x05),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        let actual = snap.speak_to_chat.as_ref().map(|s| s.enabled);
+        if actual != Some(enabled) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones kept Speak-to-Chat {} instead of {}",
+                if actual.unwrap_or(false) { "on" } else { "off" },
+                if enabled { "on" } else { "off" }
+            )));
+        }
         Ok(())
     }
 
@@ -1095,18 +1194,25 @@ impl MdrSession {
         let tx = table1::tx_set_speak_to_chat_config(&cfg);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T1, &tx, 0xFD, Some(0x05))
             .await?;
-        self.update_external_telemetry(|s| {
-            let stc = s.speak_to_chat.get_or_insert_with(|| SpeakToChatState {
-                enabled: false,
-                sensitivity: cfg.sensitivity,
-                voice_focus: cfg.voice_focus,
-                timeout: cfg.timeout,
-            });
-            stc.sensitivity = cfg.sensitivity;
-            stc.voice_focus = cfg.voice_focus;
-            stc.timeout = cfg.timeout;
-        })
-        .await;
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_system_ext_param(0x05),
+            0xFB,
+            Some(0x05),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        let matched = snap.speak_to_chat.as_ref().is_some_and(|s| {
+            s.sensitivity == cfg.sensitivity
+                && s.voice_focus == cfg.voice_focus
+                && s.timeout == cfg.timeout
+        });
+        if !matched {
+            return Err(SessionError::Protocol(
+                "Headphones did not apply the requested Speak-to-Chat options; synced back to hardware state."
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1114,8 +1220,21 @@ impl MdrSession {
         let tx = table1::tx_set_gs_bool(0xD1, enabled);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T1, &tx, 0xD9, Some(0xD1))
             .await?;
-        self.update_external_telemetry(|s| s.touch_panel_enabled = Some(enabled))
-            .await;
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_gs_param(0xD1),
+            0xD7,
+            Some(0xD1),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        if snap.touch_panel_enabled != Some(enabled) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones kept Touch Sensor Panel {} instead of {}",
+                if snap.touch_panel_enabled.unwrap_or(false) { "on" } else { "off" },
+                if enabled { "on" } else { "off" }
+            )));
+        }
         Ok(())
     }
 
@@ -1123,8 +1242,21 @@ impl MdrSession {
         let tx = table1::tx_set_wear_detection(enabled);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T1, &tx, 0xF9, Some(0x03))
             .await?;
-        self.update_external_telemetry(|s| s.wear_detection_enabled = Some(enabled))
-            .await;
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_system_param(0x03),
+            0xF7,
+            Some(0x03),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        if snap.wear_detection_enabled != Some(enabled) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones kept Wear Detection {} instead of {}",
+                if snap.wear_detection_enabled.unwrap_or(false) { "on" } else { "off" },
+                if enabled { "on" } else { "off" }
+            )));
+        }
         Ok(())
     }
 
@@ -1132,8 +1264,20 @@ impl MdrSession {
         let tx = table1::tx_set_auto_power_off(mode);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T1, &tx, 0xF9, Some(0x04))
             .await?;
-        self.update_external_telemetry(|s| s.auto_power_off = Some(mode))
-            .await;
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_system_param(0x04),
+            0xF7,
+            Some(0x04),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        if snap.auto_power_off != Some(mode) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones kept Automatic Power Off as {:?} instead of {:?}",
+                snap.auto_power_off, mode
+            )));
+        }
         Ok(())
     }
 
@@ -1142,14 +1286,20 @@ impl MdrSession {
         let tx = table1::tx_set_custom_button(mode);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T1, &tx, 0xF9, Some(0x06))
             .await?;
-        let _ = self
-            .request(
-                DATA_TYPE_MDR_T1,
-                &table1::tx_get_system_param(0x06),
-                0xF7,
-                Some(0x06),
-            )
-            .await;
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_system_param(0x06),
+            0xF7,
+            Some(0x06),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        if snap.custom_button != Some(mode) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones rejected CUSTOM button mode {:?} and stayed on {:?}",
+                mode, snap.custom_button
+            )));
+        }
         Ok(())
     }
 
@@ -1157,12 +1307,22 @@ impl MdrSession {
         let tx = table2::tx_vg_set_enabled(enabled);
         self.set_and_await_ntfy(DATA_TYPE_MDR_T2, &tx, 0x49, Some(0x01))
             .await?;
-        self.update_external_telemetry(|s| {
-            if let Some(ref mut vg) = s.voice_guidance {
-                vg.enabled = enabled;
-            }
-        })
-        .await;
+        self.request(
+            DATA_TYPE_MDR_T2,
+            &table2::tx_vg_get_param(0x01),
+            0x47,
+            Some(0x01),
+        )
+        .await?;
+        let snap = self.broadcast_snapshot().await;
+        let actual = snap.voice_guidance.as_ref().map(|v| v.enabled);
+        if actual != Some(enabled) {
+            return Err(SessionError::Protocol(format!(
+                "Headphones kept Voice Guidance {} instead of {}",
+                if actual.unwrap_or(false) { "on" } else { "off" },
+                if enabled { "on" } else { "off" }
+            )));
+        }
         Ok(())
     }
 
@@ -1189,11 +1349,27 @@ impl MdrSession {
             Ok(_) | Err(SessionError::ReplyTimeout { .. }) => {}
             Err(err) => return Err(err),
         }
-        self.update_external_telemetry(|s| {
-            let mp = s.multipoint.get_or_insert_with(MultipointState::default);
-            mp.enabled = enabled;
-        })
-        .await;
+        // Best-effort readback: headset may drop RFCOMM immediately while rebooting Bluetooth
+        if self
+            .request(
+                DATA_TYPE_MDR_T1,
+                &table1::tx_get_gs_param(0xD2),
+                0xD7,
+                Some(0xD2),
+            )
+            .await
+            .is_ok()
+        {
+            let snap = self.broadcast_snapshot().await;
+            let actual = snap.multipoint.as_ref().map(|m| m.enabled);
+            if actual != Some(enabled) {
+                return Err(SessionError::Protocol(format!(
+                    "Headphones kept Multipoint {} instead of {}",
+                    if actual.unwrap_or(false) { "enabled" } else { "disabled" },
+                    if enabled { "enabled" } else { "disabled" }
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1215,16 +1391,15 @@ impl MdrSession {
         }
 
         // Always read back true hardware pairing status via T2 PERI_GET_STATUS (32 01 -> 33 01)
-        let _ = self
-            .request(
-                DATA_TYPE_MDR_T2,
-                &table2::tx_peri_get_status(),
-                0x33,
-                Some(0x01),
-            )
-            .await;
+        self.request(
+            DATA_TYPE_MDR_T2,
+            &table2::tx_peri_get_status(),
+            0x33,
+            Some(0x01),
+        )
+        .await?;
 
-        let snap = self.snapshot().await;
+        let snap = self.broadcast_snapshot().await;
         let active = snap
             .multipoint
             .as_ref()
@@ -1236,17 +1411,19 @@ impl MdrSession {
             .map(|m| m.enabled)
             .unwrap_or(false);
 
-        if enabled && !active {
-            if !mp_enabled {
+        if enabled != active {
+            if enabled && !mp_enabled {
                 return Err(SessionError::Protocol(
                     "Headset stayed out of pairing mode while Multipoint is disabled. Enable 'Connect to 2 Devices Simultaneously' in System first, or power off the headphones and hold the Power button for 7 seconds."
                         .into(),
                 ));
             }
-            return Err(SessionError::Protocol(
+            return Err(SessionError::Protocol(if enabled {
                 "Headset did not confirm Bluetooth pairing mode (T2 0x33 remained inactive). You can also power off the headphones and hold the Power button for 7 seconds."
-                    .into(),
-            ));
+                    .into()
+            } else {
+                "Headset remained in Bluetooth pairing mode after requesting exit.".into()
+            }));
         }
 
         Ok(())
