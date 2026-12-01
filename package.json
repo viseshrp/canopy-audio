@@ -1,0 +1,141 @@
+{
+  "name": "canopy-audio",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Clean-room native Windows & macOS desktop control center for Bluetooth wireless headphones (MDR v1 RFCOMM)",
+  "license": "MIT",
+  "author": "Canopy Audio Contributors",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/viseshrp/canopy-audio.git"
+  },
+  "homepage": "https://github.com/viseshrp/canopy-audio#readme",
+  "bugs": {
+    "url": "https://github.com/viseshrp/canopy-audio/issues"
+  },
+  "main": "electron/main.cjs",
+  "type": "module",
+  "os": [
+    "win32",
+    "darwin"
+  ],
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "electron": "electron .",
+    "pack:win": "npm run build && electron-builder --win dir --x64 --publish never",
+    "pack:mac": "npm run build && electron-builder --mac dir --arm64 --publish never",
+    "dist:win": "npm run build && electron-builder --win nsis zip --x64 --publish never",
+    "dist:mac:arm64": "npm run build && electron-builder --mac dmg zip --arm64 --publish never",
+    "dist:mac:x64": "npm run build && electron-builder --mac dmg zip --x64 --publish never"
+  },
+  "dependencies": {
+    "input-switch-polyfill": "^1.0.2",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  },
+  "build": {
+    "appId": "io.canopyaudio.desktop",
+    "productName": "Canopy Audio",
+    "copyright": "Copyright (c) 2026 Canopy Audio Contributors",
+    "artifactName": "Canopy-Audio-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "build/icons",
+        "to": "icons"
+      }
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "viseshrp",
+        "repo": "canopy-audio",
+        "releaseType": "release"
+      }
+    ],
+    "win": {
+      "icon": "build/icons/icon.ico",
+      "extraResources": [
+        {
+          "from": "target/release/canopy-engine.exe",
+          "to": "bin/canopy-engine.exe"
+        }
+      ],
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Canopy Audio"
+    },
+    "mac": {
+      "icon": "build/icons/icon.png",
+      "category": "public.app-category.utilities",
+      "entitlements": "build/Entitlements.plist",
+      "entitlementsInherit": "build/Entitlements.plist",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "extraResources": [
+        {
+          "from": "target/release/canopy-engine",
+          "to": "bin/canopy-engine"
+        }
+      ],
+      "extendInfo": {
+        "NSBluetoothAlwaysUsageDescription": "Canopy Audio uses Bluetooth Classic RFCOMM to read and tune noise canceling, equalizer, and smart listening settings on your connected headphones."
+      },
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ]
+    }
+  }
+}

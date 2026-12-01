@@ -1,0 +1,236 @@
+name: Release (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish on GitHub (e.g. v0.1.0)"
+        required: true
+        type: string
+      draft:
+        description: "Create as a draft GitHub Release"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark as a prerelease on GitHub"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-tag:
+    name: Resolve Release Tag
+    runs-on: macos-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      draft: ${{ steps.meta.outputs.draft }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Validate and resolve tag metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            DRAFT="${{ inputs.draft }}"
+            PRERELEASE="${{ inputs.prerelease }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            DRAFT="false"
+            if [[ "$TAG" == *"-"* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Error: Release tag '$TAG' must match SemVer starting with 'v' (e.g. v0.1.0)" >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Resolved GitHub release: tag=$TAG version=$VERSION draft=$DRAFT prerelease=$PRERELEASE"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: resolve-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-x64
+            label: Windows (x64)
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            engine_name: canopy-engine.exe
+            dist_cmd: npm run dist:win
+            native_test: true
+          - id: macos-arm64
+            label: macOS (Apple Silicon arm64)
+            os: macos-latest
+            rust_target: aarch64-apple-darwin
+            engine_name: canopy-engine
+            dist_cmd: npm run dist:mac:arm64
+            native_test: true
+          - id: macos-x64
+            label: macOS (Intel x64)
+            os: macos-latest
+            rust_target: x86_64-apple-darwin
+            engine_name: canopy-engine
+            dist_cmd: npm run dist:mac:x64
+            native_test: false
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Align package version with release tag
+        run: npm version --no-git-tag-version --allow-same-version "${{ needs.resolve-tag.outputs.version }}"
+
+      - name: Run Rust workspace unit tests
+        if: matrix.native_test
+        run: cargo test --workspace --locked
+
+      - name: Build canopy-engine for ${{ matrix.rust_target }}
+        run: cargo build --release --locked -p canopy-engine --target ${{ matrix.rust_target }}
+
+      - name: Stage target binary for Electron packaging (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "target\release" | Out-Null
+          Copy-Item -Force "target\${{ matrix.rust_target }}\release\${{ matrix.engine_name }}" "target\release\${{ matrix.engine_name }}"
+
+      - name: Stage target binary for Electron packaging (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          cp -f "target/${{ matrix.rust_target }}/release/${{ matrix.engine_name }}" "target/release/${{ matrix.engine_name }}"
+          chmod +x "target/release/${{ matrix.engine_name }}"
+
+      - name: Package Electron desktop release artifacts
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: ${{ matrix.dist_cmd }}
+
+      - name: Collect distributable artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-upload" | Out-Null
+          Get-ChildItem -Path "release" -File | Where-Object {
+            $_.Name -match '\.(exe|zip)$' -and $_.Name -notmatch '\.blockmap$'
+          } | Copy-Item -Destination "release-upload"
+          Get-ChildItem -Path "release-upload"
+
+      - name: Collect distributable artifacts (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-upload
+          shopt -s nullglob
+          for f in release/*.dmg release/*.zip; do
+            cp "$f" release-upload/
+          done
+          ls -lh release-upload/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.id }}
+          path: release-upload/*
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release (Win & macOS)
+    needs: [resolve-tag, build]
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows & macOS release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-release
+          shasum -a 256 -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          DRAFT="${{ needs.resolve-tag.outputs.draft }}"
+          PRERELEASE="${{ needs.resolve-tag.outputs.prerelease }}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing GitHub release $TAG..."
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            ARGS=(
+              "$TAG"
+              dist-release/*
+              --title "Canopy Audio $TAG"
+              --generate-notes
+              --target "${{ github.sha }}"
+            )
+            if [ "$DRAFT" = "true" ]; then
+              ARGS+=(--draft)
+            fi
+            if [ "$PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            echo "Creating GitHub release $TAG..."
+            gh release create "${ARGS[@]}"
+          fi

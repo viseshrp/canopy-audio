@@ -1,0 +1,121 @@
+name: CI (Windows & macOS)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (x64)
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            extra_rust_target: ""
+            engine_bin: target/release/canopy-engine.exe
+            pack_cmd: npm run pack:win
+          - name: macOS (arm64 + x64 engine check)
+            os: macos-latest
+            rust_target: aarch64-apple-darwin
+            extra_rust_target: x86_64-apple-darwin
+            engine_bin: target/release/canopy-engine
+            pack_cmd: npm run pack:mac
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.extra_rust_target != '' && format('{0},{1}', matrix.rust_target, matrix.extra_rust_target) || matrix.rust_target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck & build frontend
+        run: npm run build
+
+      - name: Run Rust workspace unit tests
+        run: cargo test --workspace --locked
+
+      - name: Build native canopy-engine (release)
+        run: cargo build --release --locked -p canopy-engine
+
+      - name: Verify macOS x86_64 cross-compilation
+        if: matrix.extra_rust_target != ''
+        run: cargo build --release --locked -p canopy-engine --target ${{ matrix.extra_rust_target }}
+
+      - name: Smoke-test canopy-engine startup (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = (Resolve-Path "${{ matrix.engine_bin }}").Path
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.CreateNoWindow = $true
+          $p = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $line = $p.StandardOutput.ReadLine()
+            Write-Host "Engine stdout: $line"
+            if (-not $line -or $line -notmatch '"engine-ready"') {
+              throw "Expected engine-ready event, got: $line"
+            }
+          } finally {
+            if (-not $p.HasExited) { $p.Kill() }
+            $p.WaitForExit(3000) | Out-Null
+          }
+
+      - name: Smoke-test canopy-engine startup (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          line=$(python3 -c '
+          import subprocess, sys
+          p = subprocess.Popen(["./target/release/canopy-engine"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          try:
+              first = p.stdout.readline().strip()
+              print(first)
+              if "engine-ready" not in first:
+                  sys.exit(1)
+          finally:
+              p.terminate()
+              try:
+                  p.wait(timeout=3)
+              except Exception:
+                  p.kill()
+          ')
+          echo "Engine stdout: $line"
+
+      - name: Dry-run Electron packaging
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: ${{ matrix.pack_cmd }}

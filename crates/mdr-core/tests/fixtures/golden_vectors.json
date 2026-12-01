@@ -1,0 +1,750 @@
+{
+  "schema_version": "1.0.0",
+  "device": "Reference MDR v1 Headset (Protocol 0x7000)",
+  "golden_frame_vectors": [
+    {
+      "id": "GV-001",
+      "name": "COMMON_RET_BATTERY_60PCT_ESCAPE_3C",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "11003c00",
+      "expected_decoded": {
+        "battery_percent": 60,
+        "charging": false,
+        "tests_escape_byte": "0x3C -> 3D 2C"
+      },
+      "wire_hex": "3e0c000000000411003d2c005d3c",
+      "checksum_hex": "0x5d"
+    },
+    {
+      "id": "GV-002",
+      "name": "COMMON_RET_BATTERY_61PCT_ESCAPE_3D",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "11003d01",
+      "expected_decoded": {
+        "battery_percent": 61,
+        "charging": true,
+        "tests_escape_byte": "0x3D -> 3D 2D"
+      },
+      "wire_hex": "3e0c010000000411003d2d01603c",
+      "checksum_hex": "0x60"
+    },
+    {
+      "id": "GV-003",
+      "name": "COMMON_RET_BATTERY_62PCT_ESCAPE_3E",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "11003e00",
+      "expected_decoded": {
+        "battery_percent": 62,
+        "charging": false,
+        "tests_escape_byte": "0x3E -> 3D 2E"
+      },
+      "wire_hex": "3e0c000000000411003d2e005f3c",
+      "checksum_hex": "0x5f"
+    },
+    {
+      "id": "GV-004",
+      "name": "ACK_SEQ_1",
+      "data_type": 1,
+      "seq": 1,
+      "payload_hex": "",
+      "expected_decoded": {
+        "kind": "ack",
+        "next_expected_seq": 1
+      },
+      "wire_hex": "3e010100000000023c",
+      "checksum_hex": "0x02"
+    },
+    {
+      "id": "GV-005",
+      "name": "CONNECT_RET_PROTOCOL_INFO",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "01007000",
+      "expected_decoded": {
+        "protocol_version": "0x7000"
+      },
+      "wire_hex": "3e0c010000000401007000823c",
+      "checksum_hex": "0x82"
+    },
+    {
+      "id": "GV-006",
+      "name": "CONNECT_RET_DEVICE_INFO_MODEL",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "05010a57482d31303030584d34",
+      "expected_decoded": {
+        "model_name": "WH-1000XM4"
+      },
+      "wire_hex": "3e0c010000000d05010a57482d31303030584d34903c",
+      "checksum_hex": "0x90"
+    },
+    {
+      "id": "GV-007",
+      "name": "CONNECT_RET_DEVICE_INFO_FW",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "050205332e302e31",
+      "expected_decoded": {
+        "firmware_version": "3.0.1"
+      },
+      "wire_hex": "3e0c0000000008050205332e302e31103c",
+      "checksum_hex": "0x10"
+    },
+    {
+      "id": "GV-008",
+      "name": "CONNECT_RET_SUPPORT_FUNCTION",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "0700167162f58151a1e1e2d2f6d1f4f33912131130c1142221",
+      "expected_decoded": {
+        "function_count": 22
+      },
+      "wire_hex": "3e0c01000000190700167162f58151a1e1e2d2f6d1f4f33912131130c1142221783c",
+      "checksum_hex": "0x78"
+    },
+    {
+      "id": "GV-009",
+      "name": "COMMON_RET_AUDIO_CODEC_AAC",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "190002",
+      "expected_decoded": {
+        "codec": "aac"
+      },
+      "wire_hex": "3e0c00000000031900022a3c",
+      "checksum_hex": "0x2a"
+    },
+    {
+      "id": "GV-010",
+      "name": "COMMON_NTFY_UPSCALING_DSEE_EXTREME_ACTIVE",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "17000201",
+      "expected_decoded": {
+        "upscaling_type": "dsee_extreme",
+        "active": true
+      },
+      "wire_hex": "3e0c0100000004170002012b3c",
+      "checksum_hex": "0x2b"
+    },
+    {
+      "id": "GV-011",
+      "name": "EQEBB_RET_EXTENDED_INFO_6BANDS",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "5b01061000010101900103e80109c401189c013e80",
+      "expected_decoded": {
+        "bands": [
+          "ClearBass",
+          400,
+          1000,
+          2500,
+          6300,
+          16000
+        ]
+      },
+      "wire_hex": "3e0c00000000155b01061000010101900103e80109c401189c013d2e80543c",
+      "checksum_hex": "0x54"
+    },
+    {
+      "id": "GV-012",
+      "name": "EQEBB_SET_CUSTOM_STEP1_SELECT_MANUAL",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "5801a000",
+      "expected_decoded": {
+        "preset": "manual",
+        "band_count": 0
+      },
+      "wire_hex": "3e0c00000000045801a000093c",
+      "checksum_hex": "0x09"
+    },
+    {
+      "id": "GV-013",
+      "name": "EQEBB_SET_CUSTOM_STEP2_WRITE_0XFF",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "5801ff060c0b0a090b0c",
+      "expected_decoded": {
+        "preset": "active_slot_0xff",
+        "signed_bands": [
+          2,
+          1,
+          0,
+          -1,
+          1,
+          2
+        ]
+      },
+      "wire_hex": "3e0c010000000a5801ff060c0b0a090b0cb63c",
+      "checksum_hex": "0xb6"
+    },
+    {
+      "id": "GV-014",
+      "name": "NCASM_RET_PARAM_FULL_NC",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "6702010202010000",
+      "expected_decoded": {
+        "effect": true,
+        "nc_mode": "anc_full",
+        "asm_mode": "normal",
+        "asm_level": 0
+      },
+      "wire_hex": "3e0c00000000086702010202010000833c",
+      "checksum_hex": "0x83"
+    },
+    {
+      "id": "GV-015",
+      "name": "NCASM_SET_PARAM_AMBIENT_LVL15_VOICE",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "680201020001010f",
+      "expected_decoded": {
+        "effect": true,
+        "nc_mode": "off",
+        "asm_mode": "focus_on_voice",
+        "asm_level": 15
+      },
+      "wire_hex": "3e0c0100000008680201020001010f933c",
+      "checksum_hex": "0x93"
+    },
+    {
+      "id": "GV-016",
+      "name": "OPT_RET_PARAM_1_0_ATM",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "87010101010a",
+      "expected_decoded": {
+        "personal_optimized": true,
+        "barometric_atm": 1.0
+      },
+      "wire_hex": "3e0c000000000687010101010aa73c",
+      "checksum_hex": "0xa7"
+    },
+    {
+      "id": "GV-017",
+      "name": "PLAY_RET_PARAM_VOLUME_13_OF_31",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "a701200d",
+      "expected_decoded": {
+        "volume_step": 13,
+        "volume_max": 31
+      },
+      "wire_hex": "3e0c0100000004a701200de63c",
+      "checksum_hex": "0xe6"
+    },
+    {
+      "id": "GV-018",
+      "name": "GS_RET_PARAM_TOUCH_PANEL_ON",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "d7d10101",
+      "expected_decoded": {
+        "setting": "TOUCH_PANEL_SETTING",
+        "enabled": true
+      },
+      "wire_hex": "3e0c0000000004d7d10101ba3c",
+      "checksum_hex": "0xba"
+    },
+    {
+      "id": "GV-019",
+      "name": "GS_RET_PARAM_MULTIPOINT_OFF",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "d7d20100",
+      "expected_decoded": {
+        "setting": "MULTIPOINT_SETTING",
+        "enabled": false
+      },
+      "wire_hex": "3e0c0100000004d7d20100bb3c",
+      "checksum_hex": "0xbb"
+    },
+    {
+      "id": "GV-020",
+      "name": "AUDIO_RET_PARAM_CONN_QUALITY",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "e7010000",
+      "expected_decoded": {
+        "connection_quality": "sound_quality"
+      },
+      "wire_hex": "3e0c0000000004e7010000f83c",
+      "checksum_hex": "0xf8"
+    },
+    {
+      "id": "GV-021",
+      "name": "AUDIO_SET_PARAM_DSEE_EXTREME_AUTO",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "e8020001",
+      "expected_decoded": {
+        "dsee_extreme": true
+      },
+      "wire_hex": "3e0c0100000004e8020001fc3c",
+      "checksum_hex": "0xfc"
+    },
+    {
+      "id": "GV-022",
+      "name": "SYSTEM_RET_PARAM_WEAR_DETECT_ON",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "f7030001",
+      "expected_decoded": {
+        "wear_detection": true
+      },
+      "wire_hex": "3e0c0000000004f70300010b3c",
+      "checksum_hex": "0x0b"
+    },
+    {
+      "id": "GV-023",
+      "name": "SYSTEM_RET_PARAM_AUTO_POWER_OFF_WHEN_REMOVED",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "f704011000",
+      "expected_decoded": {
+        "auto_power_off": "off_when_removed"
+      },
+      "wire_hex": "3e0c0100000005f7040110001e3c",
+      "checksum_hex": "0x1e"
+    },
+    {
+      "id": "GV-024",
+      "name": "SYSTEM_RET_PARAM_SPEAK_TO_CHAT_ON_QUIRK",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "f7050001",
+      "expected_decoded": {
+        "speak_to_chat_enabled": true,
+        "note": "RET uses 0x00 in byte 2; SET/NTFY use 0x01 in byte 2"
+      },
+      "wire_hex": "3e0c0000000004f70500010d3c",
+      "checksum_hex": "0x0d"
+    },
+    {
+      "id": "GV-025",
+      "name": "SYSTEM_SET_PARAM_SPEAK_TO_CHAT_ON",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "f8050101",
+      "expected_decoded": {
+        "speak_to_chat_enabled": true
+      },
+      "wire_hex": "3e0c0100000004f8050101103c",
+      "checksum_hex": "0x10"
+    },
+    {
+      "id": "GV-026",
+      "name": "SYSTEM_SET_EXT_SPEAK_TO_CHAT_HIGH_60S",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "fc0500010002",
+      "expected_decoded": {
+        "sensitivity": "high",
+        "voice_focus": false,
+        "timeout": "long_60s"
+      },
+      "wire_hex": "3e0c0000000006fc0500010002163c",
+      "checksum_hex": "0x16"
+    },
+    {
+      "id": "GV-027",
+      "name": "SYSTEM_SET_PARAM_CUSTOM_BTN_OS_VOICE",
+      "data_type": 12,
+      "seq": 1,
+      "payload_hex": "f8060130",
+      "expected_decoded": {
+        "custom_button": "os_voice_assistant"
+      },
+      "wire_hex": "3e0c0100000004f8060130403c",
+      "checksum_hex": "0x40"
+    },
+    {
+      "id": "GV-028",
+      "name": "SYSTEM_SET_PARAM_CUSTOM_BTN_NONE",
+      "data_type": 12,
+      "seq": 0,
+      "payload_hex": "f80601ff",
+      "expected_decoded": {
+        "custom_button": "none"
+      },
+      "wire_hex": "3e0c0000000004f80601ff0e3c",
+      "checksum_hex": "0x0e"
+    },
+    {
+      "id": "GV-029",
+      "name": "T2_PERI_RET_CAPABILITY_8PAIRED_2CONN",
+      "data_type": 14,
+      "seq": 1,
+      "payload_hex": "3101080201",
+      "expected_decoded": {
+        "max_paired": 8,
+        "max_connected": 2,
+        "classic_bt_mgmt": true
+      },
+      "wire_hex": "3e0e01000000053101080201513c",
+      "checksum_hex": "0x51"
+    },
+    {
+      "id": "GV-030",
+      "name": "T2_VG_SET_PARAM_ON",
+      "data_type": 14,
+      "seq": 0,
+      "payload_hex": "48010101",
+      "expected_decoded": {
+        "voice_guidance_enabled": true
+      },
+      "wire_hex": "3e0e0000000004480101015d3c",
+      "checksum_hex": "0x5d"
+    },
+    {
+      "id": "GV-031",
+      "name": "T2_VG_RET_PARAM_LANGUAGE_EN",
+      "data_type": 14,
+      "seq": 1,
+      "payload_hex": "47010201",
+      "expected_decoded": {
+        "voice_guidance_language": "english_0x01"
+      },
+      "wire_hex": "3e0e0100000004470102015e3c",
+      "checksum_hex": "0x5e"
+    }
+  ],
+  "empirical_eq_presets_fw_3_0_1": {
+    "0x00_OFF": {
+      "preset_id": "0x00",
+      "name": "OFF",
+      "set_tx": "58010000",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "590100060a0a0a0a0a0a",
+        "17000200"
+      ],
+      "get_rx": "570100060a0a0a0a0a0a",
+      "raw_bands": [
+        10,
+        10,
+        10,
+        10,
+        10,
+        10
+      ],
+      "signed_minus10": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "0x10_BRIGHT": {
+      "preset_id": "0x10",
+      "name": "BRIGHT",
+      "set_tx": "58011000",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "59011006090a0f111113",
+        "17000200"
+      ],
+      "get_rx": "57011006090a0f111113",
+      "raw_bands": [
+        9,
+        10,
+        15,
+        17,
+        17,
+        19
+      ],
+      "signed_minus10": [
+        -1,
+        0,
+        5,
+        7,
+        7,
+        9
+      ]
+    },
+    "0x11_EXCITED": {
+      "preset_id": "0x11",
+      "name": "EXCITED",
+      "set_tx": "58011100",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "5901110612090b0a0d0f"
+      ],
+      "get_rx": "5701110612090b0a0d0f",
+      "raw_bands": [
+        18,
+        9,
+        11,
+        10,
+        13,
+        15
+      ],
+      "signed_minus10": [
+        8,
+        -1,
+        1,
+        0,
+        3,
+        5
+      ]
+    },
+    "0x12_MELLOW": {
+      "preset_id": "0x12",
+      "name": "MELLOW",
+      "set_tx": "58011200",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "59011206070908070604"
+      ],
+      "get_rx": "57011206070908070604",
+      "raw_bands": [
+        7,
+        9,
+        8,
+        7,
+        6,
+        4
+      ],
+      "signed_minus10": [
+        -3,
+        -1,
+        -2,
+        -3,
+        -4,
+        -6
+      ]
+    },
+    "0x13_RELAXED": {
+      "preset_id": "0x13",
+      "name": "RELAXED",
+      "set_tx": "58011300",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "59011306010709070502"
+      ],
+      "get_rx": "57011306010709070502",
+      "raw_bands": [
+        1,
+        7,
+        9,
+        7,
+        5,
+        2
+      ],
+      "signed_minus10": [
+        -9,
+        -3,
+        -1,
+        -3,
+        -5,
+        -8
+      ]
+    },
+    "0x14_VOCAL": {
+      "preset_id": "0x14",
+      "name": "VOCAL",
+      "set_tx": "58011400",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "590114060a100e0c0d09"
+      ],
+      "get_rx": "570114060a100e0c0d09",
+      "raw_bands": [
+        10,
+        16,
+        14,
+        12,
+        13,
+        9
+      ],
+      "signed_minus10": [
+        0,
+        6,
+        4,
+        2,
+        3,
+        -1
+      ]
+    },
+    "0x15_TREBLE_BOOST": {
+      "preset_id": "0x15",
+      "name": "TREBLE_BOOST",
+      "set_tx": "58011500",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "590115060a0a0a0c1014"
+      ],
+      "get_rx": "570115060a0a0a0c1014",
+      "raw_bands": [
+        10,
+        10,
+        10,
+        12,
+        16,
+        20
+      ],
+      "signed_minus10": [
+        0,
+        0,
+        0,
+        2,
+        6,
+        10
+      ]
+    },
+    "0x16_BASS_BOOST": {
+      "preset_id": "0x16",
+      "name": "BASS_BOOST",
+      "set_tx": "58011600",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "59011606110a0a0a0a0a"
+      ],
+      "get_rx": "57011606110a0a0a0a0a",
+      "raw_bands": [
+        17,
+        10,
+        10,
+        10,
+        10,
+        10
+      ],
+      "signed_minus10": [
+        7,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "0x17_SPEECH": {
+      "preset_id": "0x17",
+      "name": "SPEECH",
+      "set_tx": "58011700",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "59011706000e0d0b0c00"
+      ],
+      "get_rx": "57011706000e0d0b0c00",
+      "raw_bands": [
+        0,
+        14,
+        13,
+        11,
+        12,
+        0
+      ],
+      "signed_minus10": [
+        -10,
+        4,
+        3,
+        1,
+        2,
+        -10
+      ]
+    },
+    "0xA0_MANUAL": {
+      "preset_id": "0xA0",
+      "name": "MANUAL",
+      "set_tx": "5801a000",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "5901a0060a0a0a0a0a0a"
+      ],
+      "get_rx": "5701a0060a0a0a0a0a0a",
+      "raw_bands": [
+        10,
+        10,
+        10,
+        10,
+        10,
+        10
+      ],
+      "signed_minus10": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "0xA1_CUSTOM_1": {
+      "preset_id": "0xA1",
+      "name": "CUSTOM_1",
+      "set_tx": "5801a100",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "5901a1060a0a0a0a0a0a"
+      ],
+      "get_rx": "5701a1060a0a0a0a0a0a",
+      "raw_bands": [
+        10,
+        10,
+        10,
+        10,
+        10,
+        10
+      ],
+      "signed_minus10": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "0xA2_CUSTOM_2": {
+      "preset_id": "0xA2",
+      "name": "CUSTOM_2",
+      "set_tx": "5801a200",
+      "set_acks": 1,
+      "ntfy_rx": [
+        "5901a206130a0a0a0b0c"
+      ],
+      "get_rx": "5701a206130a0a0a0b0c",
+      "raw_bands": [
+        19,
+        10,
+        10,
+        10,
+        11,
+        12
+      ],
+      "signed_minus10": [
+        9,
+        0,
+        0,
+        0,
+        1,
+        2
+      ]
+    }
+  },
+  "ble_beacon_vector": {
+    "ble_random_addr": "C0:DE:00:11:22:33",
+    "local_name": "LE_REFERENCE_HEADSET",
+    "company_id_hex": "0x012D",
+    "mfr_data_hex": "040001310503a1b2c3d40440d5000000000000",
+    "decoded": {
+      "beacon_type": "0x0400",
+      "proto_model": "0x0131",
+      "series_flag": "0x05",
+      "color_code": "0x03",
+      "ble_hash_hex": "a1b2c3d4",
+      "state_flags": "0x04",
+      "capability_flags": "0x40",
+      "state_checksum": "0xD5"
+    }
+  },
+  "live_frames_cross_verified": 297
+}
