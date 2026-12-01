@@ -139,6 +139,24 @@ export interface DeviceIdentity {
   supportedFunctionIds: number[];
 }
 
+export interface BatterySaverBackup {
+  ncAsm: NcAsmMode | null;
+  dseeExtremeEnabled: boolean | null;
+  speakToChatEnabled: boolean | null;
+  eqPreset: EqPresetId | null;
+  eqBands: EqBands | null;
+  autoPowerOff: AutoPowerOffMode | null;
+  touchPanelEnabled: boolean | null;
+  voiceGuidanceEnabled: boolean | null;
+}
+
+export interface BatterySaverState {
+  enabled: boolean;
+  autoEnableBelowPercent: number | null;
+  triggeredAutomatically: boolean;
+  savedSettings?: BatterySaverBackup | null;
+}
+
 export interface DeviceSnapshot {
   connectionState: ConnectionState;
   lastError: string | null;
@@ -163,6 +181,7 @@ export interface DeviceSnapshot {
   playback: PlaybackState | null;
   audioGuard: AudioProfileGuardState;
   bleProximity: BleProximityInfo;
+  batterySaver?: BatterySaverState;
 }
 
 export interface AutomationRule {
@@ -217,6 +236,7 @@ export interface AppPreferences {
   autoConnectLastDevice: boolean;
   lastConnectedMac: string | null;
   hotkeys: GlobalHotkeyConfig;
+  batterySaver?: BatterySaverState;
 }
 
 export interface HeadphoneControlApi {
@@ -244,6 +264,8 @@ export interface HeadphoneControlApi {
   setAutoPowerOff(mode: AutoPowerOffMode): Promise<void>;
   setCustomButton(mode: CustomButtonMode): Promise<void>;
   setVoiceGuidanceEnabled(enabled: boolean): Promise<void>;
+  setBatterySaverMode(enabled: boolean): Promise<DeviceSnapshot>;
+  setBatterySaverAutoThreshold(threshold: number | null): Promise<DeviceSnapshot>;
 
   // Multipoint & Power (Guarded — UI must show confirmation dialog first)
   setMultipointEnabled(enabled: boolean, userConfirmedReconnect: boolean): Promise<void>;

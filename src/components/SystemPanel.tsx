@@ -1,4 +1,5 @@
-import { MessageSquare, Power, Radio, RotateCcw, Sliders, Volume2 } from 'lucide-react';
+import { Leaf, MessageSquare, Power, Radio, RotateCcw, Sliders, Volume2 } from 'lucide-react';
+import { estimateBatteryProfile, formatEstHours } from '../services/batteryEstimate';
 import type {
   AudioFeedbackMode,
   AutoPowerOffMode,
@@ -13,6 +14,8 @@ interface SystemPanelProps {
   snapshot: DeviceSnapshot;
   audioFeedbackMode: AudioFeedbackMode;
   disabled: boolean;
+  onSetBatterySaverMode: (enabled: boolean) => void;
+  onSetBatterySaverAutoThreshold: (threshold: number | null) => void;
   onSetAudioFeedbackMode: (mode: AudioFeedbackMode) => void;
   onSetSpeakToChatEnabled: (enabled: boolean) => void;
   onSetSpeakToChatConfig: (cfg: Omit<SpeakToChatState, 'enabled'>) => void;
@@ -30,6 +33,8 @@ export function SystemPanel({
   snapshot,
   audioFeedbackMode,
   disabled,
+  onSetBatterySaverMode,
+  onSetBatterySaverAutoThreshold,
   onSetAudioFeedbackMode,
   onSetSpeakToChatEnabled,
   onSetSpeakToChatConfig,
@@ -42,6 +47,13 @@ export function SystemPanel({
   onRequestResetDefaults,
   onRequestPowerOff,
 }: SystemPanelProps) {
+  const bs = snapshot.batterySaver ?? {
+    enabled: false,
+    autoEnableBelowPercent: null,
+    triggeredAutomatically: false,
+    savedSettings: null,
+  };
+  const estimate = estimateBatteryProfile(snapshot);
   const stc = snapshot.speakToChat ?? {
     enabled: false,
     sensitivity: 'auto' as SpeakToChatSensitivity,
@@ -59,6 +71,107 @@ export function SystemPanel({
 
   return (
     <div className="panel-stack">
+      {/* Battery Saver Card (Minimal Power Hardware Profile) */}
+      <article className={`studio-card${bs.enabled ? ' battery-saver-card-active' : ''}`}>
+        <div className="card-header">
+          <div className="card-title-group">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <h2 className="card-title">Battery Saver Mode</h2>
+              <span className={bs.enabled ? 'pill teal' : 'pill'}>
+                {bs.enabled
+                  ? bs.triggeredAutomatically
+                    ? 'Auto-Active · Minimal Power'
+                    : 'Active · Minimal Power'
+                  : estimate.activeDrainCount === 0
+                    ? 'Already Minimal'
+                    : `${estimate.activeDrainCount} power drain${estimate.activeDrainCount === 1 ? '' : 's'} active`}
+              </span>
+            </div>
+            <p id="battery-saver-desc" className="card-subtitle">
+              {bs.enabled
+                ? `Est. ${formatEstHours(estimate.remainingHours)} remaining (~${estimate.maxHours}h full). Turn off to restore your previous ANC, EQ, DSEE, Speak-to-Chat, and sensor settings.`
+                : `Est. ${formatEstHours(estimate.remainingHours)} remaining (~${estimate.maxHours}h full). Minimal mode disables high-drain DSP & sensors for up to ~${estimate.saverMaxHours}h without dropping Bluetooth.`}
+            </p>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Leaf
+              size={18}
+              color={bs.enabled ? 'var(--teal)' : 'var(--ink-secondary)'}
+              aria-hidden="true"
+            />
+            <label htmlFor="battery-saver-master-switch" className="visually-hidden">
+              Enable Battery Saver Mode
+            </label>
+            <input
+              id="battery-saver-master-switch"
+              type="checkbox"
+              role="switch"
+              // @ts-expect-error standard HTML switch attribute
+              switch=""
+              className="studio-switch"
+              aria-describedby="battery-saver-desc"
+              disabled={disabled}
+              checked={bs.enabled}
+              onChange={(e) => onSetBatterySaverMode(e.currentTarget.checked)}
+            />
+          </div>
+        </div>
+
+        <ul className="battery-drain-grid" aria-label="Managed hardware power drains">
+          {estimate.items.map((item) => (
+            <li
+              key={item.id}
+              className={`battery-drain-item${item.draining ? ' is-draining' : ' is-saved'}`}
+            >
+              <div className="battery-drain-top">
+                <span className="battery-drain-name">{item.label}</span>
+                <span className={item.draining ? 'pill amber' : 'pill teal'}>
+                  {item.draining ? item.impact : 'Saved'}
+                </span>
+              </div>
+              <span className="battery-drain-status">{item.statusText}</span>
+            </li>
+          ))}
+        </ul>
+
+        {(snapshot.multipoint?.enabled || snapshot.activeCodec === 'ldac') && (
+          <p className="battery-saver-advisory">
+            {snapshot.multipoint?.enabled && snapshot.activeCodec === 'ldac'
+              ? 'Extra savings tip: Multipoint and LDAC remain on to avoid Bluetooth audio dropouts. Turning Multipoint off in System or switching to Stable Connection saves additional radio power.'
+              : snapshot.multipoint?.enabled
+                ? 'Extra savings tip: Multipoint remains on so Battery Saver never restarts Bluetooth. Disabling 2-device Multipoint below saves additional dual-link radio power.'
+                : 'Extra savings tip: LDAC is active (~24h–30h max vs. 38h on AAC/SBC). Switching Bluetooth Connection Quality to Stable Connection in Sound saves extra codec power.'}
+          </p>
+        )}
+
+        <div className="setting-row" style={{ marginBlockStart: 12, paddingBlockStart: 12, borderTop: '1px solid var(--border-subtle)' }}>
+          <div className="setting-label-col">
+            <label htmlFor="battery-saver-auto-select" className="setting-label">
+              Auto-Enable on Low Battery
+            </label>
+            <span id="battery-saver-auto-desc" className="setting-desc">
+              Automatically switch to minimal power once per charge when battery drops below threshold
+            </span>
+          </div>
+          <select
+            id="battery-saver-auto-select"
+            className="studio-select"
+            aria-describedby="battery-saver-auto-desc"
+            disabled={disabled}
+            value={bs.autoEnableBelowPercent === null ? 'off' : String(bs.autoEnableBelowPercent)}
+            onChange={(e) => {
+              const v = e.currentTarget.value;
+              onSetBatterySaverAutoThreshold(v === 'off' ? null : Number(v));
+            }}
+          >
+            <option value="off">Off (Manual only)</option>
+            <option value="15">Below 15%</option>
+            <option value="20">Below 20%</option>
+            <option value="30">Below 30%</option>
+          </select>
+        </div>
+      </article>
+
       {/* Speak-to-Chat Card */}
       <article className="studio-card">
         <div className="card-header">

@@ -37,6 +37,10 @@ const api = {
   setCustomButton: (mode) => ipcRenderer.invoke('canopy:rpc', 'setCustomButton', { mode }),
   setVoiceGuidanceEnabled: (enabled) =>
     ipcRenderer.invoke('canopy:rpc', 'setVoiceGuidanceEnabled', { enabled }),
+  setBatterySaverMode: (enabled) =>
+    ipcRenderer.invoke('canopy:rpc', 'setBatterySaverMode', { enabled }),
+  setBatterySaverAutoThreshold: (threshold) =>
+    ipcRenderer.invoke('canopy:rpc', 'setBatterySaverAutoThreshold', { threshold }),
 
   // Multipoint & Power
   setMultipointEnabled: (enabled, userConfirmedReconnect) =>

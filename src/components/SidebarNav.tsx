@@ -2,6 +2,7 @@ import {
   Activity,
   AudioLines,
   ChevronRight,
+  Leaf,
   Monitor,
   Moon,
   RefreshCw,
@@ -12,6 +13,7 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
+import { estimateBatteryProfile, formatEstHours } from '../services/batteryEstimate';
 import type { AppPreferences, DeviceSnapshot } from '../shared/types';
 
 export type NavTabId = 'sound' | 'equalizer' | 'system' | 'guard' | 'diagnostics';
@@ -24,6 +26,7 @@ interface SidebarNavProps {
   onSelectTab: (tab: NavTabId) => void;
   onOpenDevices: () => void;
   onRefresh: () => void;
+  onToggleBatterySaver: (enabled: boolean) => void;
   onToggleAdvanced: () => void;
   onCycleTheme: () => void;
 }
@@ -36,10 +39,13 @@ export function SidebarNav({
   onSelectTab,
   onOpenDevices,
   onRefresh,
+  onToggleBatterySaver,
   onToggleAdvanced,
   onCycleTheme,
 }: SidebarNavProps) {
   const isReady = snapshot.connectionState === 'ready';
+  const batterySaverOn = snapshot.batterySaver?.enabled === true;
+  const batteryEstimate = isReady ? estimateBatteryProfile(snapshot) : null;
   const modelName =
     snapshot.identity?.modelName && snapshot.identity.modelName.trim().length > 0
       ? snapshot.identity.modelName
@@ -154,7 +160,13 @@ export function SidebarNav({
             {isReady && snapshot.activeCodec !== 'undetermined' && (
               <span className="pill accent">{snapshot.activeCodec.toUpperCase()}</span>
             )}
-            {isReady && snapshot.dseeExtremeLiveActive && (
+            {isReady && batterySaverOn && (
+              <span className="pill teal">
+                <Leaf size={10} aria-hidden="true" />
+                Saver
+              </span>
+            )}
+            {isReady && !batterySaverOn && snapshot.dseeExtremeLiveActive && (
               <span className="pill teal">
                 <Sparkles size={10} aria-hidden="true" />
                 DSEE
@@ -166,6 +178,43 @@ export function SidebarNav({
             </span>
           </div>
         </button>
+
+        {/* Quick Battery Saver Strip */}
+        {isReady && (
+          <div className={`sidebar-saver-card${batterySaverOn ? ' active' : ''}`}>
+            <div className="sidebar-saver-info">
+              <div className="sidebar-saver-title-row">
+                <Leaf
+                  size={14}
+                  color={batterySaverOn ? 'var(--teal)' : 'var(--ink-secondary)'}
+                  aria-hidden="true"
+                />
+                <label htmlFor="sidebar-battery-saver-switch" className="sidebar-saver-label">
+                  Battery Saver
+                </label>
+              </div>
+              <span id="sidebar-battery-saver-hint" className="sidebar-saver-hint tabular">
+                {batterySaverOn
+                  ? `Minimal power · ${formatEstHours(batteryEstimate?.remainingHours ?? null)} left`
+                  : batteryEstimate?.remainingHours !== null
+                    ? `${formatEstHours(batteryEstimate?.remainingHours ?? null)} left · up to ${formatEstHours(batteryEstimate?.saverRemainingHours ?? null)}`
+                    : `Up to ~${batteryEstimate?.saverMaxHours ?? 38}h max`}
+              </span>
+            </div>
+            <input
+              id="sidebar-battery-saver-switch"
+              type="checkbox"
+              role="switch"
+              // @ts-expect-error standard HTML switch attribute
+              switch=""
+              className="studio-switch"
+              aria-describedby="sidebar-battery-saver-hint"
+              disabled={busy}
+              checked={batterySaverOn}
+              onChange={(e) => onToggleBatterySaver(e.currentTarget.checked)}
+            />
+          </div>
+        )}
 
         {/* Primary Views */}
         {isReady && (

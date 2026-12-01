@@ -110,6 +110,12 @@ function createDemoApi(): HeadphoneControlApi {
       bleHashHex: 'a1b2c3d4',
       lastSeenEpochMs: Date.now(),
     },
+    batterySaver: {
+      enabled: false,
+      autoEnableBelowPercent: null,
+      triggeredAutomatically: false,
+      savedSettings: null,
+    },
   };
 
   let profiles: LocalEqProfile[] = [
@@ -299,6 +305,69 @@ function createDemoApi(): HeadphoneControlApi {
       if (snapshot.voiceGuidance) snapshot.voiceGuidance.enabled = enabled;
       pushDiag('tx', 0x0e, enabled ? '48010101' : '48010100', 'T2 VG_SET_PARAM');
       emitState();
+    },
+    async setBatterySaverMode(enabled) {
+      const curBs = snapshot.batterySaver ?? {
+        enabled: false,
+        autoEnableBelowPercent: null,
+        triggeredAutomatically: false,
+        savedSettings: null,
+      };
+      if (enabled) {
+        const backup = curBs.savedSettings ?? {
+          ncAsm: snapshot.ncAsm,
+          dseeExtremeEnabled: snapshot.dseeExtremeEnabled,
+          speakToChatEnabled: snapshot.speakToChat?.enabled ?? null,
+          eqPreset: snapshot.eqPreset,
+          eqBands: snapshot.eqBands ? { ...snapshot.eqBands } : null,
+          autoPowerOff: snapshot.autoPowerOff,
+          touchPanelEnabled: snapshot.touchPanelEnabled,
+          voiceGuidanceEnabled: snapshot.voiceGuidance?.enabled ?? null,
+        };
+        snapshot.ncAsm = { kind: 'off' };
+        snapshot.dseeExtremeEnabled = false;
+        snapshot.dseeExtremeLiveActive = false;
+        if (snapshot.speakToChat) snapshot.speakToChat.enabled = false;
+        snapshot.eqPreset = 'off';
+        snapshot.eqBands = { clearBass: 0, hz400: 0, hz1000: 0, hz2500: 0, hz6300: 0, hz16000: 0 };
+        snapshot.autoPowerOff = 'off_when_removed';
+        snapshot.touchPanelEnabled = false;
+        if (snapshot.voiceGuidance) snapshot.voiceGuidance.enabled = false;
+        snapshot.batterySaver = { ...curBs, enabled: true, triggeredAutomatically: false, savedSettings: backup };
+      } else {
+        const b = curBs.savedSettings;
+        if (b) {
+          if (b.ncAsm) snapshot.ncAsm = b.ncAsm;
+          if (b.dseeExtremeEnabled !== null) {
+            snapshot.dseeExtremeEnabled = b.dseeExtremeEnabled;
+            snapshot.dseeExtremeLiveActive = b.dseeExtremeEnabled;
+          }
+          if (b.speakToChatEnabled !== null && snapshot.speakToChat) {
+            snapshot.speakToChat.enabled = b.speakToChatEnabled;
+          }
+          if (b.eqPreset) snapshot.eqPreset = b.eqPreset;
+          if (b.eqBands) snapshot.eqBands = { ...b.eqBands };
+          if (b.autoPowerOff) snapshot.autoPowerOff = b.autoPowerOff;
+          if (b.touchPanelEnabled !== null) snapshot.touchPanelEnabled = b.touchPanelEnabled;
+          if (b.voiceGuidanceEnabled !== null && snapshot.voiceGuidance) {
+            snapshot.voiceGuidance.enabled = b.voiceGuidanceEnabled;
+          }
+        }
+        snapshot.batterySaver = { ...curBs, enabled: false, triggeredAutomatically: false, savedSettings: null };
+      }
+      emitState();
+      return structuredClone(snapshot);
+    },
+    async setBatterySaverAutoThreshold(threshold) {
+      const curBs = snapshot.batterySaver ?? {
+        enabled: false,
+        autoEnableBelowPercent: null,
+        triggeredAutomatically: false,
+        savedSettings: null,
+      };
+      snapshot.batterySaver = { ...curBs, autoEnableBelowPercent: threshold };
+      emitState();
+      return structuredClone(snapshot);
     },
     async setMultipointEnabled(enabled, confirmed) {
       if (!confirmed) throw new Error('User confirmation required');

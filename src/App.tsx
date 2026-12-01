@@ -61,6 +61,12 @@ const INITIAL_SNAPSHOT: DeviceSnapshot = {
     bleHashHex: null,
     lastSeenEpochMs: null,
   },
+  batterySaver: {
+    enabled: false,
+    autoEnableBelowPercent: null,
+    triggeredAutomatically: false,
+    savedSettings: null,
+  },
 };
 
 const INITIAL_PREFS: AppPreferences = {
@@ -250,6 +256,46 @@ export function App() {
     await runAction(() => headphoneApi.savePreferences(next));
   };
 
+  const handleToggleBatterySaver = (enabled: boolean) => {
+    setBusy(true);
+    void runAction(
+      async () => {
+        try {
+          const snap = await headphoneApi.setBatterySaverMode(enabled);
+          applyConfirmedSnapshot(snap);
+        } finally {
+          setBusy(false);
+        }
+      },
+      enabled
+        ? 'Battery Saver enabled — minimal power profile active'
+        : 'Battery Saver disabled — previous headphone settings restored',
+      {
+        text: enabled ? 'Battery saver on' : 'Battery saver off. Previous settings restored',
+        cue: enabled ? 'on' : 'disabled',
+      },
+    );
+  };
+
+  const handleSetBatterySaverAutoThreshold = (threshold: number | null) => {
+    void runAction(
+      async () => {
+        const snap = await headphoneApi.setBatterySaverAutoThreshold(threshold);
+        applyConfirmedSnapshot(snap);
+      },
+      threshold === null
+        ? 'Automatic low-battery saver disabled'
+        : `Battery Saver will auto-enable below ${threshold}%`,
+      {
+        text:
+          threshold === null
+            ? 'Auto battery saver off'
+            : `Auto battery saver below ${threshold} percent`,
+        cue: 'select',
+      },
+    );
+  };
+
   const handleToggleAdvanced = () => {
     const nextEnabled = !preferences.advancedMode;
     void persistPreferences({ ...preferences, advancedMode: nextEnabled });
@@ -383,6 +429,7 @@ export function App() {
           void scanDevices();
         }}
         onRefresh={() => void handleRefresh()}
+        onToggleBatterySaver={handleToggleBatterySaver}
         onToggleAdvanced={handleToggleAdvanced}
         onCycleTheme={handleCycleTheme}
       />
@@ -604,7 +651,9 @@ export function App() {
               <SystemPanel
                 snapshot={snapshot}
                 audioFeedbackMode={audioFeedbackMode}
-                disabled={!isReady}
+                disabled={!isReady || busy}
+                onSetBatterySaverMode={handleToggleBatterySaver}
+                onSetBatterySaverAutoThreshold={handleSetBatterySaverAutoThreshold}
                 onSetAudioFeedbackMode={(mode) => {
                   void persistPreferences({ ...preferences, audioFeedbackMode: mode });
                   if (mode === 'voice') {

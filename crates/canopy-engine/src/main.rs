@@ -2,13 +2,14 @@ mod automation;
 mod storage;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mdr_core::{
-    AppPreferences, AudioProfileGuardState, AutoPowerOffMode, AutomationRule,
-    ConnectionQualityMode, ConnectionState, CustomButtonMode, CustomEqSlot, DeviceSnapshot,
-    EqBands, EqPresetId, LocalEqProfile, MdrSession, NcAsmMode, PlaybackOperation,
+    AppPreferences, AudioProfileGuardState, AutoPowerOffMode, AutomationRule, BatterySaverBackup,
+    BatterySaverState, ConnectionQualityMode, ConnectionState, CustomButtonMode, CustomEqSlot,
+    DeviceSnapshot, EqBands, EqPresetId, LocalEqProfile, MdrSession, NcAsmMode, PlaybackOperation,
     SpeakToChatConfig,
 };
 use os_bridge::{BleWatcherHandle, OsMediaPollResult};
@@ -165,6 +166,9 @@ struct EngineState {
     latest_snapshot: RwLock<DeviceSnapshot>,
     ble_watcher: StdMutex<Option<BleWatcherHandle>>,
     automation: Mutex<AutomationEngine>,
+    battery_saver: RwLock<BatterySaverState>,
+    battery_saver_op: Mutex<()>,
+    auto_battery_saver_armed: AtomicBool,
 }
 
 impl EngineState {
@@ -175,9 +179,11 @@ impl EngineState {
     }
 
     async fn emit_snapshot(&self, snap: &DeviceSnapshot) {
+        let bs = self.battery_saver.read().await.clone();
         let merged = {
             let mut guard = self.latest_snapshot.write().await;
             let mut next = snap.clone();
+            next.battery_saver = bs;
             if next.audio_guard.a2dp_endpoint_name.is_none()
                 && guard.audio_guard.a2dp_endpoint_name.is_some()
             {
@@ -196,17 +202,260 @@ impl EngineState {
     }
 
     async fn snapshot(&self) -> DeviceSnapshot {
-        if let Some(sess) = self.session.read().await.clone() {
-            let mut snap = sess.snapshot().await;
+        let bs = self.battery_saver.read().await.clone();
+        let mut snap = if let Some(sess) = self.session.read().await.clone() {
+            let mut s = sess.snapshot().await;
             let cached_guard = self.latest_snapshot.read().await.audio_guard.clone();
-            if snap.audio_guard.a2dp_endpoint_name.is_none()
+            if s.audio_guard.a2dp_endpoint_name.is_none()
                 && cached_guard.a2dp_endpoint_name.is_some()
             {
-                snap.audio_guard = cached_guard;
+                s.audio_guard = cached_guard;
             }
-            snap
+            s
         } else {
             self.latest_snapshot.read().await.clone()
+        };
+        snap.battery_saver = bs;
+        snap
+    }
+
+    async fn persist_battery_saver_state(&self, bs: BatterySaverState) -> Result<(), String> {
+        {
+            let mut slot = self.battery_saver.write().await;
+            *slot = bs.clone();
+        }
+        let mut prefs = self.storage.load_preferences();
+        prefs.battery_saver = bs;
+        self.storage.save_preferences(&prefs)
+    }
+
+    /// Enable or disable minimal-power Battery Saver mode.
+    /// Turning ON captures the exact live hardware state and disables every major non-rebooting
+    /// power drain backed by Sony WH-1000XM4 specifications (NC/Ambient Off, DSEE Extreme Off,
+    /// Speak-to-Chat Off, Equalizer Off, Auto Power Off When Removed, Touch Panel Off, Voice Guide Off).
+    /// Turning OFF restores the exact saved settings (including custom 6-band EQ curves).
+    async fn set_battery_saver_mode(
+        self: &Arc<Self>,
+        enabled: bool,
+        triggered_automatically: bool,
+    ) -> Result<DeviceSnapshot, String> {
+        let _op_guard = self.battery_saver_op.lock().await;
+        let sess = self.active_session().await?;
+        let current_snap = sess.snapshot().await;
+        let current_bs = self.battery_saver.read().await.clone();
+
+        if enabled {
+            let backup = if current_bs.enabled && current_bs.saved_settings.is_some() {
+                current_bs.saved_settings.clone()
+            } else {
+                Some(BatterySaverBackup {
+                    nc_asm: current_snap.nc_asm,
+                    dsee_extreme_enabled: current_snap.dsee_extreme_enabled,
+                    speak_to_chat_enabled: current_snap.speak_to_chat.as_ref().map(|s| s.enabled),
+                    eq_preset: current_snap.eq_preset,
+                    eq_bands: current_snap.eq_bands,
+                    auto_power_off: current_snap.auto_power_off,
+                    touch_panel_enabled: current_snap.touch_panel_enabled,
+                    voice_guidance_enabled: current_snap.voice_guidance.as_ref().map(|v| v.enabled),
+                })
+            };
+
+            let mut failures: Vec<String> = Vec::new();
+            let mut attempted = 0usize;
+
+            if current_snap.nc_asm != Some(NcAsmMode::Off) {
+                attempted += 1;
+                if let Err(e) = sess.set_nc_asm(NcAsmMode::Off).await {
+                    failures.push(format!("NC/Ambient: {e}"));
+                }
+            }
+            if current_snap.dsee_extreme_enabled != Some(false) {
+                attempted += 1;
+                if let Err(e) = sess.set_dsee_extreme(false).await {
+                    failures.push(format!("DSEE Extreme: {e}"));
+                }
+            }
+            if current_snap.speak_to_chat.as_ref().map(|s| s.enabled) != Some(false) {
+                attempted += 1;
+                if let Err(e) = sess.set_speak_to_chat_enabled(false).await {
+                    failures.push(format!("Speak-to-Chat: {e}"));
+                }
+            }
+            if current_snap.eq_preset != Some(EqPresetId::Off) {
+                attempted += 1;
+                if let Err(e) = sess.set_eq_preset(EqPresetId::Off).await {
+                    failures.push(format!("Equalizer: {e}"));
+                }
+            }
+            if current_snap.auto_power_off != Some(AutoPowerOffMode::OffWhenRemoved) {
+                attempted += 1;
+                if let Err(e) = sess
+                    .set_auto_power_off(AutoPowerOffMode::OffWhenRemoved)
+                    .await
+                {
+                    failures.push(format!("Auto Power Off: {e}"));
+                }
+            }
+            if current_snap.touch_panel_enabled != Some(false) {
+                attempted += 1;
+                if let Err(e) = sess.set_touch_panel_enabled(false).await {
+                    failures.push(format!("Touch Panel: {e}"));
+                }
+            }
+            if current_snap.voice_guidance.as_ref().map(|v| v.enabled) != Some(false) {
+                attempted += 1;
+                if let Err(e) = sess.set_voice_guidance_enabled(false).await {
+                    failures.push(format!("Voice Guide: {e}"));
+                }
+            }
+
+            if attempted > 0 && failures.len() == attempted {
+                return Err(format!(
+                    "Failed to apply Battery Saver settings: {}",
+                    failures.join("; ")
+                ));
+            }
+
+            let next_bs = BatterySaverState {
+                enabled: true,
+                auto_enable_below_percent: current_bs.auto_enable_below_percent,
+                triggered_automatically,
+                saved_settings: backup,
+            };
+            self.persist_battery_saver_state(next_bs).await?;
+            let confirmed = self.snapshot().await;
+            self.emit_snapshot(&confirmed).await;
+            if !failures.is_empty() {
+                warn!("Battery Saver partial warnings: {}", failures.join("; "));
+            }
+            Ok(confirmed)
+        } else {
+            if !triggered_automatically {
+                self.auto_battery_saver_armed.store(false, Ordering::SeqCst);
+            }
+            let mut failures: Vec<String> = Vec::new();
+
+            if let Some(backup) = current_bs.saved_settings.clone() {
+                if let Some(mode) = backup.nc_asm {
+                    if current_snap.nc_asm != Some(mode) {
+                        if let Err(e) = sess.set_nc_asm(mode).await {
+                            failures.push(format!("NC/Ambient: {e}"));
+                        }
+                    }
+                }
+                if let Some(dsee) = backup.dsee_extreme_enabled {
+                    if current_snap.dsee_extreme_enabled != Some(dsee) {
+                        if let Err(e) = sess.set_dsee_extreme(dsee).await {
+                            failures.push(format!("DSEE Extreme: {e}"));
+                        }
+                    }
+                }
+                if let Some(stc) = backup.speak_to_chat_enabled {
+                    if current_snap.speak_to_chat.as_ref().map(|s| s.enabled) != Some(stc) {
+                        if let Err(e) = sess.set_speak_to_chat_enabled(stc).await {
+                            failures.push(format!("Speak-to-Chat: {e}"));
+                        }
+                    }
+                }
+                if let Some(preset) = backup.eq_preset {
+                    let custom_slot = match preset {
+                        EqPresetId::Manual => Some(CustomEqSlot::Manual),
+                        EqPresetId::Custom1 => Some(CustomEqSlot::Custom1),
+                        EqPresetId::Custom2 => Some(CustomEqSlot::Custom2),
+                        _ => None,
+                    };
+                    if let (Some(slot), Some(bands)) = (custom_slot, backup.eq_bands) {
+                        if current_snap.eq_preset != Some(preset)
+                            || current_snap.eq_bands != Some(bands)
+                        {
+                            if let Err(e) = sess.set_eq_custom_bands(slot, bands).await {
+                                failures.push(format!("Equalizer: {e}"));
+                            }
+                        }
+                    } else if current_snap.eq_preset != Some(preset) {
+                        if let Err(e) = sess.set_eq_preset(preset).await {
+                            failures.push(format!("Equalizer: {e}"));
+                        }
+                    }
+                }
+                if let Some(apo) = backup.auto_power_off {
+                    if current_snap.auto_power_off != Some(apo) {
+                        if let Err(e) = sess.set_auto_power_off(apo).await {
+                            failures.push(format!("Auto Power Off: {e}"));
+                        }
+                    }
+                }
+                if let Some(touch) = backup.touch_panel_enabled {
+                    if current_snap.touch_panel_enabled != Some(touch) {
+                        if let Err(e) = sess.set_touch_panel_enabled(touch).await {
+                            failures.push(format!("Touch Panel: {e}"));
+                        }
+                    }
+                }
+                if let Some(vg) = backup.voice_guidance_enabled {
+                    if current_snap.voice_guidance.as_ref().map(|v| v.enabled) != Some(vg) {
+                        if let Err(e) = sess.set_voice_guidance_enabled(vg).await {
+                            failures.push(format!("Voice Guide: {e}"));
+                        }
+                    }
+                }
+            }
+
+            let next_bs = BatterySaverState {
+                enabled: false,
+                auto_enable_below_percent: current_bs.auto_enable_below_percent,
+                triggered_automatically: false,
+                saved_settings: None,
+            };
+            self.persist_battery_saver_state(next_bs).await?;
+            let confirmed = self.snapshot().await;
+            self.emit_snapshot(&confirmed).await;
+            if !failures.is_empty() {
+                warn!("Battery Saver restore warnings: {}", failures.join("; "));
+            }
+            Ok(confirmed)
+        }
+    }
+
+    async fn evaluate_low_battery_auto_saver(self: &Arc<Self>, snap: &DeviceSnapshot) {
+        if snap.connection_state != ConnectionState::Ready {
+            return;
+        }
+        let bs = self.battery_saver.read().await.clone();
+        let Some(threshold) = bs.auto_enable_below_percent else {
+            return;
+        };
+        let charging = snap.is_charging.unwrap_or(false);
+        let Some(pct) = snap.battery_percent else {
+            return;
+        };
+
+        // Re-arm once headphones plug in or climb comfortably above the threshold
+        if charging || pct >= threshold.saturating_add(5) {
+            self.auto_battery_saver_armed.store(true, Ordering::SeqCst);
+            return;
+        }
+
+        if !bs.enabled
+            && pct <= threshold
+            && self
+                .auto_battery_saver_armed
+                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let st = Arc::clone(self);
+            tokio::spawn(async move {
+                info!("Battery at {pct}% (<= {threshold}%); auto-enabling Battery Saver mode");
+                if st.set_battery_saver_mode(true, true).await.is_ok() {
+                    st.emit_event(
+                        "shell-announcement",
+                        json!({
+                            "text": format!("Battery at {pct} percent. Battery saver enabled"),
+                            "cue": "on"
+                        }),
+                    );
+                }
+            });
         }
     }
 
@@ -257,11 +506,15 @@ impl EngineState {
         tokio::spawn(async move {
             loop {
                 match state_rx.recv().await {
-                    Ok(snap) => st_state.emit_snapshot(&snap).await,
+                    Ok(snap) => {
+                        st_state.emit_snapshot(&snap).await;
+                        st_state.evaluate_low_battery_auto_saver(&snap).await;
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!("state broadcast lagged by {skipped} frames; resyncing latest hardware snapshot");
                         let latest = sess_state.snapshot().await;
                         st_state.emit_snapshot(&latest).await;
+                        st_state.evaluate_low_battery_auto_saver(&latest).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -323,7 +576,8 @@ impl EngineState {
         }
 
         self.emit_snapshot(&hydrated).await;
-        Ok(hydrated)
+        self.evaluate_low_battery_auto_saver(&hydrated).await;
+        Ok(self.snapshot().await)
     }
 
     async fn disconnect(&self) {
@@ -763,14 +1017,40 @@ impl EngineState {
                 .map_err(|e| e.to_string())?;
                 serde_json::to_value(guard).map_err(|e| e.to_string())
             }
+            "setBatterySaverMode" => {
+                let enabled = params
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "missing enabled".to_string())?;
+                let snap = self.set_battery_saver_mode(enabled, false).await?;
+                serde_json::to_value(snap).map_err(|e| e.to_string())
+            }
+            "setBatterySaverAutoThreshold" => {
+                let threshold = params
+                    .get("threshold")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as u8).clamp(10, 50));
+                let mut bs = self.battery_saver.read().await.clone();
+                bs.auto_enable_below_percent = threshold;
+                self.auto_battery_saver_armed.store(true, Ordering::SeqCst);
+                self.persist_battery_saver_state(bs).await?;
+                let snap = self.snapshot().await;
+                self.emit_snapshot(&snap).await;
+                self.evaluate_low_battery_auto_saver(&snap).await;
+                serde_json::to_value(self.snapshot().await).map_err(|e| e.to_string())
+            }
             "getPreferences" => {
-                serde_json::to_value(self.storage.load_preferences()).map_err(|e| e.to_string())
+                let mut prefs = self.storage.load_preferences();
+                prefs.battery_saver = self.battery_saver.read().await.clone();
+                serde_json::to_value(prefs).map_err(|e| e.to_string())
             }
             "savePreferences" => {
-                let prefs: AppPreferences = serde_json::from_value(
+                let mut prefs: AppPreferences = serde_json::from_value(
                     params.get("prefs").cloned().unwrap_or(Value::Null),
                 )
                 .map_err(|e| e.to_string())?;
+                // Keep authoritative Battery Saver backup/active state intact when saving UI prefs
+                prefs.battery_saver = self.battery_saver.read().await.clone();
                 self.storage.save_preferences(&prefs)?;
                 Ok(Value::Null)
             }
@@ -936,13 +1216,21 @@ async fn main() {
         }
     });
 
+    let storage = AppStorage::new(data_dir);
+    let initial_bs = storage.load_preferences().battery_saver;
+    let mut initial_snap = DeviceSnapshot::default();
+    initial_snap.battery_saver = initial_bs.clone();
+
     let state = Arc::new(EngineState {
         out_tx: out_tx.clone(),
-        storage: AppStorage::new(data_dir),
+        storage,
         session: RwLock::new(None),
-        latest_snapshot: RwLock::new(DeviceSnapshot::default()),
+        latest_snapshot: RwLock::new(initial_snap),
         ble_watcher: StdMutex::new(None),
         automation: Mutex::new(AutomationEngine::default()),
+        battery_saver: RwLock::new(initial_bs),
+        battery_saver_op: Mutex::new(()),
+        auto_battery_saver_armed: AtomicBool::new(true),
     });
 
     state.spawn_background_monitors();
@@ -986,6 +1274,8 @@ async fn main() {
                     | "setVoiceGuidanceEnabled"
                     | "setMultipointEnabled"
                     | "setPairingMode"
+                    | "setBatterySaverMode"
+                    | "setBatterySaverAutoThreshold"
             );
             let outcome = st.dispatch(&req.method, req.params).await;
             // Always emit the confirmed hardware snapshot before replying to any setting write

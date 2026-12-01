@@ -589,6 +589,8 @@ fn test_ipc_contract_serde_strings_match_typescript() {
     )
     .unwrap();
     assert_eq!(legacy_prefs.audio_feedback_mode, mdr_core::AudioFeedbackMode::Voice);
+    assert!(!legacy_prefs.battery_saver.enabled);
+    assert_eq!(legacy_prefs.battery_saver.auto_enable_below_percent, None);
     assert_eq!(
         serde_json::to_string(&mdr_core::AudioFeedbackMode::Chime).unwrap(),
         "\"chime\""

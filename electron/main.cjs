@@ -135,7 +135,8 @@ function formatTrayStatus(snap) {
   else if (snap.ncAsm?.kind === 'anc_wind') mode = 'Wind NR';
   else if (snap.ncAsm?.kind === 'ambient') mode = `Ambient ${snap.ncAsm.level}`;
   else if (snap.ncAsm?.kind === 'off') mode = 'Off';
-  return `${model} · ${bat} · ${mode}`;
+  const saverTag = snap.batterySaver?.enabled ? ' · Battery Saver' : '';
+  return `${model} · ${bat} · ${mode}${saverTag}`;
 }
 
 function emitShellAnnouncement(text, cue) {
@@ -212,6 +213,24 @@ function buildTrayMenu(snap) {
           )
           .catch(() => emitShellAnnouncement('Setting not applied', 'error')),
     },
+    {
+      label: 'Battery Saver Mode',
+      type: 'checkbox',
+      checked: Boolean(snap?.batterySaver?.enabled),
+      click: () => {
+        const nextEnabled = !Boolean(snap?.batterySaver?.enabled);
+        void rpcCall('setBatterySaverMode', { enabled: nextEnabled })
+          .then((s) =>
+            emitShellAnnouncement(
+              s?.batterySaver?.enabled
+                ? 'Battery saver on'
+                : 'Battery saver off. Previous settings restored',
+              s?.batterySaver?.enabled ? 'on' : 'disabled',
+            ),
+          )
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error'));
+      },
+    },
     { type: 'separator' },
     { label: 'Open Canopy Audio', click: () => showMainWindow() },
     {
@@ -230,7 +249,7 @@ let trayTimer = null;
 function updateTrayState(snap) {
   if (!tray) return;
   const statusLabel = formatTrayStatus(snap);
-  const key = `${statusLabel}|${snap?.ncAsm?.kind || ''}|${Boolean(snap?.speakToChat?.enabled)}`;
+  const key = `${statusLabel}|${snap?.ncAsm?.kind || ''}|${Boolean(snap?.speakToChat?.enabled)}|${Boolean(snap?.batterySaver?.enabled)}`;
   if (key === lastTrayKey) return;
   lastTrayKey = key;
   if (trayTimer) clearTimeout(trayTimer);

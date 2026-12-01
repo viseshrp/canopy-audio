@@ -358,6 +358,29 @@ pub struct DeviceIdentity {
     pub supported_function_ids: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BatterySaverBackup {
+    pub nc_asm: Option<NcAsmMode>,
+    pub dsee_extreme_enabled: Option<bool>,
+    pub speak_to_chat_enabled: Option<bool>,
+    pub eq_preset: Option<EqPresetId>,
+    pub eq_bands: Option<EqBands>,
+    pub auto_power_off: Option<AutoPowerOffMode>,
+    pub touch_panel_enabled: Option<bool>,
+    pub voice_guidance_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BatterySaverState {
+    pub enabled: bool,
+    pub auto_enable_below_percent: Option<u8>,
+    pub triggered_automatically: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_settings: Option<BatterySaverBackup>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSnapshot {
@@ -384,6 +407,8 @@ pub struct DeviceSnapshot {
     pub playback: Option<PlaybackState>,
     pub audio_guard: AudioProfileGuardState,
     pub ble_proximity: BleProximityInfo,
+    #[serde(default)]
+    pub battery_saver: BatterySaverState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,6 +516,8 @@ pub struct AppPreferences {
     pub auto_connect_last_device: bool,
     pub last_connected_mac: Option<String>,
     pub hotkeys: GlobalHotkeyConfig,
+    #[serde(default)]
+    pub battery_saver: BatterySaverState,
 }
 
 impl Default for AppPreferences {
@@ -502,6 +529,7 @@ impl Default for AppPreferences {
             auto_connect_last_device: true,
             last_connected_mac: None,
             hotkeys: GlobalHotkeyConfig::default(),
+            battery_saver: BatterySaverState::default(),
         }
     }
 }
