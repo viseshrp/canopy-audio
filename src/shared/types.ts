@@ -395,6 +395,8 @@ export interface AppPreferences {
   lastConnectedMac: string | null;
   hotkeys: GlobalHotkeyConfig;
   batterySaver?: BatterySaverState;
+  minimizeToTrayOnClose?: boolean;
+  launchOnStartup?: boolean;
 }
 
 export interface HeadphoneControlApi {

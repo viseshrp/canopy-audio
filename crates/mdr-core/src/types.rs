@@ -699,6 +699,10 @@ impl Default for AudioFeedbackMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
@@ -711,6 +715,10 @@ pub struct AppPreferences {
     pub hotkeys: GlobalHotkeyConfig,
     #[serde(default)]
     pub battery_saver: BatterySaverState,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
+    #[serde(default)]
+    pub launch_on_startup: bool,
 }
 
 impl Default for AppPreferences {
@@ -723,6 +731,8 @@ impl Default for AppPreferences {
             last_connected_mac: None,
             hotkeys: GlobalHotkeyConfig::default(),
             battery_saver: BatterySaverState::default(),
+            minimize_to_tray_on_close: true,
+            launch_on_startup: false,
         }
     }
 }

@@ -1,4 +1,13 @@
-import { Leaf, MessageSquare, Power, Radio, RotateCcw, Sliders, Volume2 } from 'lucide-react';
+import {
+  Laptop,
+  Leaf,
+  MessageSquare,
+  Power,
+  Radio,
+  RotateCcw,
+  Sliders,
+  Volume2,
+} from 'lucide-react';
 import {
   describeForecastSource,
   estimateBatteryProfile,
@@ -17,10 +26,14 @@ import type {
 interface SystemPanelProps {
   snapshot: DeviceSnapshot;
   audioFeedbackMode: AudioFeedbackMode;
+  minimizeToTrayOnClose: boolean;
+  launchOnStartup: boolean;
   disabled: boolean;
   onSetBatterySaverMode: (enabled: boolean) => void;
   onSetBatterySaverAutoThreshold: (threshold: number | null) => void;
   onSetAudioFeedbackMode: (mode: AudioFeedbackMode) => void;
+  onSetMinimizeToTrayOnClose: (enabled: boolean) => void;
+  onSetLaunchOnStartup: (enabled: boolean) => void;
   onSetSpeakToChatEnabled: (enabled: boolean) => void;
   onSetSpeakToChatConfig: (cfg: Omit<SpeakToChatState, 'enabled'>) => void;
   onSetTouchPanel: (enabled: boolean) => void;
@@ -36,10 +49,14 @@ interface SystemPanelProps {
 export function SystemPanel({
   snapshot,
   audioFeedbackMode,
+  minimizeToTrayOnClose,
+  launchOnStartup,
   disabled,
   onSetBatterySaverMode,
   onSetBatterySaverAutoThreshold,
   onSetAudioFeedbackMode,
+  onSetMinimizeToTrayOnClose,
+  onSetLaunchOnStartup,
   onSetSpeakToChatEnabled,
   onSetSpeakToChatConfig,
   onSetTouchPanel,
@@ -528,6 +545,68 @@ export function SystemPanel({
           </div>
         </article>
       </div>
+
+      {/* Desktop App Behavior & Startup */}
+      <article className="studio-card">
+        <div className="card-header">
+          <div className="card-title-group">
+            <h2 className="card-title">Desktop App &amp; Startup</h2>
+            <p className="card-subtitle">
+              Control background system tray behavior and automatic sign-in launch
+            </p>
+          </div>
+          <Laptop size={17} color="var(--ink-secondary)" aria-hidden="true" />
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-label-col">
+            <label htmlFor="bg-on-close-switch" className="setting-label">
+              Run in Background When Closed
+            </label>
+            <span id="bg-on-close-desc" className="setting-desc">
+              Keep Canopy Audio in the system tray when closing the window so battery tracking,
+              hotkeys, and low-battery saver stay active. Turn off to exit completely on close.
+            </span>
+          </div>
+          <input
+            id="bg-on-close-switch"
+            type="checkbox"
+            role="switch"
+            // @ts-expect-error standard HTML switch attribute
+            switch=""
+            className="studio-switch"
+            aria-describedby="bg-on-close-desc"
+            checked={minimizeToTrayOnClose}
+            onChange={(e) => onSetMinimizeToTrayOnClose(e.currentTarget.checked)}
+          />
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-label-col">
+            <label htmlFor="launch-on-startup-switch" className="setting-label">
+              {typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform)
+                ? 'Start Automatically at macOS Login'
+                : 'Start on Windows Startup'}
+            </label>
+            <span id="launch-on-startup-desc" className="setting-desc">
+              {minimizeToTrayOnClose
+                ? 'Automatically launch quietly in the system tray when you sign in'
+                : 'Automatically open Canopy Audio when you sign in'}
+            </span>
+          </div>
+          <input
+            id="launch-on-startup-switch"
+            type="checkbox"
+            role="switch"
+            // @ts-expect-error standard HTML switch attribute
+            switch=""
+            className="studio-switch"
+            aria-describedby="launch-on-startup-desc"
+            checked={launchOnStartup}
+            onChange={(e) => onSetLaunchOnStartup(e.currentTarget.checked)}
+          />
+        </div>
+      </article>
     </div>
   );
 }

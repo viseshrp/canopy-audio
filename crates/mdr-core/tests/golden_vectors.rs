@@ -1015,3 +1015,21 @@ async fn test_os_media_authoritative_blocks_avrcp_hijack() {
 
     session.disconnect().await;
 }
+
+#[test]
+fn test_app_preferences_backward_compat_defaults() {
+    let legacy_json = r#"{
+        "advancedMode": false,
+        "themePreference": "dark",
+        "autoConnectLastDevice": true,
+        "lastConnectedMac": null,
+        "hotkeys": {
+            "cycleNcAsm": "CmdOrCtrl+Alt+A",
+            "toggleSpeakToChat": "CmdOrCtrl+Alt+S",
+            "enabled": true
+        }
+    }"#;
+    let parsed: mdr_core::AppPreferences = serde_json::from_str(legacy_json).expect("legacy prefs parse");
+    assert!(parsed.minimize_to_tray_on_close, "default background-on-close must be true");
+    assert!(!parsed.launch_on_startup, "default launch-on-startup must be false");
+}

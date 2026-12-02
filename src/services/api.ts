@@ -172,6 +172,8 @@ function createDemoApi(): HeadphoneControlApi {
       toggleSpeakToChat: 'CmdOrCtrl+Alt+S',
       enabled: true,
     },
+    minimizeToTrayOnClose: true,
+    launchOnStartup: false,
   };
 
   const diagHistory: ProtocolDiagnosticEntry[] = [

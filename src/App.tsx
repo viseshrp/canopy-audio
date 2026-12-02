@@ -81,6 +81,8 @@ const INITIAL_PREFS: AppPreferences = {
     toggleSpeakToChat: 'CmdOrCtrl+Alt+S',
     enabled: true,
   },
+  minimizeToTrayOnClose: true,
+  launchOnStartup: false,
 };
 
 function formatRpcError(err: unknown): string {
@@ -261,7 +263,11 @@ export function App() {
 
   const persistPreferences = async (next: AppPreferences) => {
     setPreferences(next);
-    await runAction(() => headphoneApi.savePreferences(next));
+    await runAction(async () => {
+      await headphoneApi.savePreferences(next);
+      const confirmed = await headphoneApi.getPreferences();
+      setPreferences(confirmed);
+    });
   };
 
   const handleToggleBatterySaver = (enabled: boolean) => {
@@ -659,6 +665,8 @@ export function App() {
               <SystemPanel
                 snapshot={snapshot}
                 audioFeedbackMode={audioFeedbackMode}
+                minimizeToTrayOnClose={preferences.minimizeToTrayOnClose !== false}
+                launchOnStartup={preferences.launchOnStartup === true}
                 disabled={!isReady || busy}
                 onSetBatterySaverMode={handleToggleBatterySaver}
                 onSetBatterySaverAutoThreshold={handleSetBatterySaverAutoThreshold}
@@ -669,6 +677,22 @@ export function App() {
                   } else if (mode === 'chime') {
                     playAudioFeedback('chime', 'Subtle chimes on', 'on');
                   }
+                }}
+                onSetMinimizeToTrayOnClose={(enabled) => {
+                  void persistPreferences({ ...preferences, minimizeToTrayOnClose: enabled });
+                  announce(
+                    enabled
+                      ? 'Canopy Audio will stay in the system tray when closed'
+                      : 'Closing the window will exit Canopy Audio completely',
+                  );
+                }}
+                onSetLaunchOnStartup={(enabled) => {
+                  void persistPreferences({ ...preferences, launchOnStartup: enabled });
+                  announce(
+                    enabled
+                      ? 'Canopy Audio will launch automatically on startup'
+                      : 'Automatic startup disabled',
+                  );
                 }}
                 onSetSpeakToChatEnabled={(enabled) =>
                   void runAction(

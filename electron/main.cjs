@@ -6,6 +6,8 @@ const readline = require('node:readline');
 
 const APP_NAME = 'Canopy Audio';
 const APP_ID = 'io.canopyaudio.desktop';
+const AUTOSTART_ARG = '--autostart';
+const startedViaAutostart = process.argv.includes(AUTOSTART_ARG);
 if (process.platform === 'win32') {
   app.setAppUserModelId(APP_ID);
 }
@@ -16,6 +18,7 @@ let engineLogStream = null;
 let engineRestartTimestamps = [];
 let engineRestartTimer = null;
 let isQuitting = false;
+let minimizeToTrayOnClose = true;
 let nextRpcId = 1;
 const pendingRpc = new Map();
 let latestSnapshot = null;
@@ -567,6 +570,74 @@ function updateThumbarButtons(snap, force = false) {
   }
 }
 
+function loadBootDesktopPrefsSync() {
+  try {
+    const p = path.join(app.getPath('userData'), 'preferences.json');
+    if (!fs.existsSync(p)) return;
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (typeof parsed?.minimizeToTrayOnClose === 'boolean') {
+      minimizeToTrayOnClose = parsed.minimizeToTrayOnClose;
+    }
+    if (typeof parsed?.themePreference === 'string') {
+      latestThemePref = parsed.themePreference;
+    }
+  } catch {
+    // ignore malformed or first-run preferences
+  }
+}
+
+function readOsLoginItemEnabled() {
+  if (!app.isPackaged || (process.platform !== 'win32' && process.platform !== 'darwin')) {
+    return null;
+  }
+  try {
+    if (process.platform === 'win32') {
+      const info = app.getLoginItemSettings({
+        path: process.execPath,
+        args: [AUTOSTART_ARG],
+      });
+      return Boolean(info.executableWillLaunchAtLogin ?? info.openAtLogin);
+    }
+    const info = app.getLoginItemSettings();
+    return Boolean(info.openAtLogin);
+  } catch {
+    return null;
+  }
+}
+
+function applyLoginItemSetting(enabled, hideInTray) {
+  if (!app.isPackaged || (process.platform !== 'win32' && process.platform !== 'darwin')) {
+    return;
+  }
+  try {
+    if (process.platform === 'win32') {
+      app.setLoginItemSettings({
+        openAtLogin: Boolean(enabled),
+        path: process.execPath,
+        args: [AUTOSTART_ARG],
+      });
+    } else if (process.platform === 'darwin') {
+      app.setLoginItemSettings({
+        openAtLogin: Boolean(enabled),
+        openAsHidden: Boolean(hideInTray),
+      });
+    }
+  } catch {
+    // ignore OS policy restrictions
+  }
+}
+
+function applyDesktopPreferences(prefs, syncOsLoginItem = false) {
+  if (!prefs || typeof prefs !== 'object') return;
+  minimizeToTrayOnClose = prefs.minimizeToTrayOnClose !== false;
+  latestThemePref = prefs.themePreference || 'system';
+  registerGlobalHotkeys(prefs);
+  applyTitleBarTheme(latestThemePref);
+  if (syncOsLoginItem && typeof prefs.launchOnStartup === 'boolean') {
+    applyLoginItemSetting(prefs.launchOnStartup, minimizeToTrayOnClose);
+  }
+}
+
 function createMainWindow() {
   const iconPath =
     resolveIconPath(process.platform === 'win32' ? 'icon.ico' : 'icon.png') ||
@@ -602,9 +673,12 @@ function createMainWindow() {
   });
 
   mainWindow.once('ready-to-show', () => {
-    mainWindow.show();
-    mainWindow.focus();
-    updateThumbarButtons(latestSnapshot, true);
+    // On OS autostart, start quietly in the system tray if background-on-close is enabled
+    if (!startedViaAutostart || !minimizeToTrayOnClose) {
+      mainWindow.show();
+      mainWindow.focus();
+      updateThumbarButtons(latestSnapshot, true);
+    }
   });
 
   // Re-attach Windows taskbar thumbnail toolbar whenever window returns from system tray
@@ -615,11 +689,13 @@ function createMainWindow() {
     setTimeout(() => updateThumbarButtons(latestSnapshot, true), 60);
   });
 
-  // Closing the window hides cleanly to system tray (Quit from tray exits fully)
+  // Closing either hides to system tray or quits completely depending on user preference
   mainWindow.on('close', (event) => {
-    if (!isQuitting) {
+    if (!isQuitting && minimizeToTrayOnClose) {
       event.preventDefault();
       mainWindow.hide();
+    } else {
+      isQuitting = true;
     }
   });
 
@@ -635,15 +711,19 @@ function createMainWindow() {
 // Single generic IPC bridge forwarding directly to pure-Rust canopy-engine
 ipcMain.handle('canopy:rpc', async (_event, method, params) => {
   const res = await rpcCall(method, params);
-  if (method === 'savePreferences' && params?.prefs) {
-    latestThemePref = params.prefs.themePreference || 'system';
-    registerGlobalHotkeys(params.prefs);
-    applyTitleBarTheme(latestThemePref);
+  if (method === 'getPreferences' && res && typeof res === 'object') {
+    const osStartup = readOsLoginItemEnabled();
+    if (osStartup !== null) {
+      res.launchOnStartup = osStartup;
+    }
+  } else if (method === 'savePreferences' && params?.prefs) {
+    applyDesktopPreferences(params.prefs, true);
   }
   return res;
 });
 
 app.whenReady().then(async () => {
+  loadBootDesktopPrefsSync();
   startEngine();
   setupTray();
   createMainWindow();
@@ -655,9 +735,7 @@ app.whenReady().then(async () => {
 
   try {
     const prefs = await rpcCall('getPreferences');
-    latestThemePref = prefs?.themePreference || 'system';
-    registerGlobalHotkeys(prefs);
-    applyTitleBarTheme(latestThemePref);
+    applyDesktopPreferences(prefs, false);
   } catch {
     // defaults handled by engine
   }
@@ -696,5 +774,8 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  // Stay resident in system tray until user clicks Quit
+  if (!minimizeToTrayOnClose || isQuitting) {
+    isQuitting = true;
+    app.quit();
+  }
 });
