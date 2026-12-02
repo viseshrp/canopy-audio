@@ -8,6 +8,9 @@ const APP_NAME = 'Canopy Audio';
 let mainWindow = null;
 let tray = null;
 let engineProc = null;
+let engineLogStream = null;
+let engineRestartTimestamps = [];
+let engineRestartTimer = null;
 let isQuitting = false;
 let nextRpcId = 1;
 const pendingRpc = new Map();
@@ -48,15 +51,43 @@ function resolveIconPath(filename) {
   return null;
 }
 
+function openEngineLog(dataDir) {
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const logPath = path.join(dataDir, 'engine.log');
+    if (fs.existsSync(logPath)) {
+      const st = fs.statSync(logPath);
+      if (st.size > 512 * 1024) {
+        fs.truncateSync(logPath, 0);
+      }
+    }
+    if (engineLogStream) {
+      try {
+        engineLogStream.end();
+      } catch {
+        // ignore
+      }
+    }
+    engineLogStream = fs.createWriteStream(logPath, { flags: 'a' });
+    engineLogStream.write(`\n--- Canopy Audio engine start ${new Date().toISOString()} ---\n`);
+  } catch {
+    engineLogStream = null;
+  }
+}
+
 function startEngine() {
+  if (engineProc && !engineProc.killed) return;
   const binPath = resolveEngineBinary();
   const dataDir = app.getPath('userData');
-  engineProc = spawn(binPath, ['--data-dir', dataDir], {
+  openEngineLog(dataDir);
+
+  const proc = spawn(binPath, ['--data-dir', dataDir], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
+  engineProc = proc;
 
-  const rl = readline.createInterface({ input: engineProc.stdout });
+  const rl = readline.createInterface({ input: proc.stdout });
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -88,23 +119,71 @@ function startEngine() {
     }
   });
 
-  engineProc.stderr.on('data', (chunk) => {
+  proc.stderr.on('data', (chunk) => {
+    if (engineLogStream) {
+      try {
+        engineLogStream.write(chunk);
+      } catch {
+        // ignore
+      }
+    }
     if (!app.isPackaged) {
       process.stderr.write(chunk);
     }
   });
 
-  engineProc.on('exit', () => {
+  proc.on('exit', (code, signal) => {
+    if (engineLogStream) {
+      try {
+        engineLogStream.write(
+          `--- Canopy Audio engine exited (code=${code}, signal=${signal}) ${new Date().toISOString()} ---\n`,
+        );
+      } catch {
+        // ignore
+      }
+    }
+    if (engineProc === proc) {
+      engineProc = null;
+    }
     for (const [, entry] of pendingRpc) {
-      entry.reject(new Error('Engine process exited'));
+      entry.reject(new Error('Engine process exited — restarting automatically'));
     }
     pendingRpc.clear();
-    engineProc = null;
+
+    if (!isQuitting) {
+      const now = Date.now();
+      engineRestartTimestamps = engineRestartTimestamps.filter((ts) => now - ts < 60_000);
+      if (engineRestartTimestamps.length < 5) {
+        engineRestartTimestamps.push(now);
+        const delayMs = 350 * engineRestartTimestamps.length;
+        if (engineRestartTimer) clearTimeout(engineRestartTimer);
+        engineRestartTimer = setTimeout(() => {
+          engineRestartTimer = null;
+          if (!isQuitting && !engineProc) {
+            startEngine();
+            void rpcCall('getPreferences')
+              .then((prefs) => {
+                registerGlobalHotkeys(prefs);
+                applyTitleBarTheme(prefs?.themePreference);
+              })
+              .catch(() => {});
+          }
+        }, delayMs);
+      }
+    }
   });
 }
 
 function rpcCall(method, params = {}) {
   return new Promise((resolve, reject) => {
+    if ((!engineProc || engineProc.killed || !engineProc.stdin.writable) && !isQuitting) {
+      try {
+        startEngine();
+      } catch (err) {
+        reject(err);
+        return;
+      }
+    }
     if (!engineProc || engineProc.killed || !engineProc.stdin.writable) {
       reject(new Error('Canopy Audio engine is not running'));
       return;
@@ -429,11 +508,22 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (engineRestartTimer) {
+    clearTimeout(engineRestartTimer);
+    engineRestartTimer = null;
+  }
   globalShortcut.unregisterAll();
   if (engineProc && !engineProc.killed) {
     try {
       engineProc.stdin.end();
       engineProc.kill();
+    } catch {
+      // ignore
+    }
+  }
+  if (engineLogStream) {
+    try {
+      engineLogStream.end();
     } catch {
       // ignore
     }

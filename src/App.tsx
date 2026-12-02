@@ -83,6 +83,11 @@ const INITIAL_PREFS: AppPreferences = {
   },
 };
 
+function formatRpcError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '').trim();
+}
+
 export function App() {
   const [snapshot, setSnapshot] = useState<DeviceSnapshot>(INITIAL_SNAPSHOT);
   const [preferences, setPreferences] = useState<AppPreferences>(INITIAL_PREFS);
@@ -136,7 +141,7 @@ export function App() {
           playAudioFeedback(audioFeedbackModeRef.current, audioCue.text, audioCue.cue);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = formatRpcError(err);
         setErrorBanner(msg);
         announce(msg, true);
         if (audioCue) {
@@ -162,7 +167,7 @@ export function App() {
       const list = await headphoneApi.listPairedDevices();
       setCandidates(list);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatRpcError(err));
     } finally {
       setBusy(false);
     }
@@ -337,7 +342,7 @@ export function App() {
       setSnapshot(snap);
       announce('Headphone settings synced');
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(formatRpcError(err));
     } finally {
       setBusy(false);
     }

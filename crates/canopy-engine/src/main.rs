@@ -647,11 +647,15 @@ impl EngineState {
 
         let expected_hash = hydrated.ble_proximity.ble_hash_hex.clone();
         let sess_ble = session.clone();
+        // Capture Tokio runtime handle explicitly: WinRT BLE callbacks (and macOS CoreBluetooth)
+        // fire on OS threadpool threads outside any Tokio worker context, so bare `tokio::spawn`
+        // would panic across the FFI boundary and abort the engine process.
+        let rt_handle = tokio::runtime::Handle::current();
         let handle = os_bridge::start_ble_proximity_watcher(
             expected_hash,
             Box::new(move |ble_info| {
                 let s = sess_ble.clone();
-                tokio::spawn(async move {
+                rt_handle.spawn(async move {
                     s.update_external_telemetry(|snap| snap.ble_proximity = ble_info)
                         .await;
                 });
@@ -1386,6 +1390,10 @@ async fn main() {
         )
         .init();
 
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("FATAL canopy-engine panic: {info}");
+    }));
+
     let data_dir = parse_data_dir_arg();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
@@ -1566,5 +1574,27 @@ mod tests {
         let mut s = base.clone();
         s.voice_guidance.as_mut().unwrap().enabled = true;
         assert!(snapshot_violates_battery_saver(&s));
+    }
+
+    #[tokio::test]
+    async fn test_ble_callback_from_external_os_thread_uses_runtime_handle_safely() {
+        let rt_handle = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel::<i16>();
+        let tx_cell = StdMutex::new(Some(tx));
+        let cb: Box<dyn Fn(i16) + Send + Sync> = Box::new(move |rssi| {
+            if let Ok(mut guard) = tx_cell.lock() {
+                if let Some(sender) = guard.take() {
+                    rt_handle.spawn(async move {
+                        let _ = sender.send(rssi);
+                    });
+                }
+            }
+        });
+        // Run on a brand-new OS thread completely outside Tokio (simulating WinRT ThreadPool)
+        let join = std::thread::spawn(move || {
+            cb(-42);
+        });
+        assert!(join.join().is_ok(), "OS callback thread must never panic");
+        assert_eq!(rx.await.unwrap(), -42);
     }
 }
