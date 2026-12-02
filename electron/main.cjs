@@ -430,10 +430,21 @@ function applyTitleBarTheme(themePref) {
   }
 }
 
+function logShell(message) {
+  if (!engineLogStream) return;
+  try {
+    engineLogStream.write(`[shell ${new Date().toISOString()}] ${message}\n`);
+  } catch {
+    // ignore log write errors
+  }
+}
+
 let thumbarIconCache = new Map();
 let lastThumbarKey = '';
 let thumbarRetryTimer = null;
 let thumbarRetryCount = 0;
+let thumbarOptimisticPlaying = null;
+let thumbarOptimisticTimer = null;
 let latestThemePref = 'system';
 
 function loadThumbarIcon(filename) {
@@ -446,12 +457,30 @@ function loadThumbarIcon(filename) {
   return img;
 }
 
+function setOptimisticPlaying(nextPlaying) {
+  thumbarOptimisticPlaying = nextPlaying;
+  if (thumbarOptimisticTimer) clearTimeout(thumbarOptimisticTimer);
+  thumbarOptimisticTimer = setTimeout(() => {
+    thumbarOptimisticTimer = null;
+    thumbarOptimisticPlaying = null;
+    updateThumbarButtons(latestSnapshot, true);
+  }, 1600);
+}
+
 function updateThumbarButtons(snap, force = false) {
   if (process.platform !== 'win32') return;
   if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
 
   const isReady = snap?.connectionState === 'ready';
-  const isPlaying = snap?.playback?.isPlaying === true;
+  const livePlaying = snap?.playback?.isPlaying === true;
+  if (thumbarOptimisticPlaying !== null && livePlaying === thumbarOptimisticPlaying) {
+    thumbarOptimisticPlaying = null;
+    if (thumbarOptimisticTimer) {
+      clearTimeout(thumbarOptimisticTimer);
+      thumbarOptimisticTimer = null;
+    }
+  }
+  const isPlaying = thumbarOptimisticPlaying !== null ? thumbarOptimisticPlaying : livePlaying;
   const trackTitle = (snap?.playback?.trackTitle || '').trim();
   const ncKind = snap?.ncAsm?.kind || 'off';
   const ambLevel = snap?.ncAsm?.kind === 'ambient' ? snap.ncAsm.level : 20;
@@ -460,18 +489,20 @@ function updateThumbarButtons(snap, force = false) {
 
   const key = `${isReady}|${isPlaying}|${trackTitle}|${ncKind}|${ambLevel}|${saverOn}|${theme}`;
   if (!force && key === lastThumbarKey) return;
-  lastThumbarKey = key;
 
-  const flags = isReady ? ['enabled'] : ['disabled'];
-  const playTooltip = !isReady
-    ? 'Play / Pause (Connect headphones)'
-    : isPlaying
-      ? trackTitle
-        ? `Pause — ${trackTitle}`
-        : 'Pause'
-      : trackTitle
-        ? `Play — ${trackTitle}`
-        : 'Play';
+  // CRITICAL: Electron's TaskbarHost::GetThumbarButtonFlags (taskbar_host.cc) rejects
+  // the string 'enabled' and returns false AFTER clearing callback_map_. Enabled buttons
+  // MUST pass an empty flags array [] (which maps to THBF_ENABLED = 0).
+  const mediaFlags = [];
+  const deviceFlags = isReady ? [] : ['disabled'];
+
+  const playTooltip = isPlaying
+    ? trackTitle
+      ? `Pause — ${trackTitle}`
+      : 'Pause'
+    : trackTitle
+      ? `Play — ${trackTitle}`
+      : 'Play';
 
   let ancIcon = `thumb-anc-off-${theme}.png`;
   let ancTooltip = 'Noise Control Off · Click for ANC';
@@ -497,57 +528,99 @@ function updateThumbarButtons(snap, force = false) {
 
   const buttons = [
     {
-      tooltip: isReady ? 'Previous Track' : 'Previous Track (Connect headphones)',
+      tooltip: 'Previous Track',
       icon: loadThumbarIcon(`thumb-prev-${theme}.png`),
-      flags,
+      flags: mediaFlags,
       click: () => {
-        void rpcCall('sendPlaybackControl', { op: 'previous' }).catch(() => {});
+        logShell('thumbar click: previous');
+        void rpcCall('sendPlaybackControl', { op: 'previous' }).catch((err) => {
+          logShell(`thumbar previous error: ${err?.message || err}`);
+        });
       },
     },
     {
       tooltip: playTooltip,
       icon: loadThumbarIcon(isPlaying ? `thumb-pause-${theme}.png` : `thumb-play-${theme}.png`),
-      flags,
+      flags: mediaFlags,
       click: () => {
-        const op = latestSnapshot?.playback?.isPlaying === true ? 'pause' : 'play';
-        void rpcCall('sendPlaybackControl', { op }).catch(() => {});
+        const currentlyPlaying =
+          thumbarOptimisticPlaying !== null
+            ? thumbarOptimisticPlaying
+            : latestSnapshot?.playback?.isPlaying === true;
+        const op = currentlyPlaying ? 'pause' : 'play';
+        logShell(`thumbar click: play-pause -> ${op}`);
+        // Immediate visual feedback right on the taskbar icon before SMTC poll settles
+        setOptimisticPlaying(!currentlyPlaying);
+        updateThumbarButtons(latestSnapshot, true);
+        void rpcCall('sendPlaybackControl', { op }).catch((err) => {
+          logShell(`thumbar ${op} error: ${err?.message || err}`);
+          thumbarOptimisticPlaying = null;
+          updateThumbarButtons(latestSnapshot, true);
+        });
       },
     },
     {
-      tooltip: isReady ? 'Next Track' : 'Next Track (Connect headphones)',
+      tooltip: 'Next Track',
       icon: loadThumbarIcon(`thumb-next-${theme}.png`),
-      flags,
+      flags: mediaFlags,
       click: () => {
-        void rpcCall('sendPlaybackControl', { op: 'next' }).catch(() => {});
+        logShell('thumbar click: next');
+        void rpcCall('sendPlaybackControl', { op: 'next' }).catch((err) => {
+          logShell(`thumbar next error: ${err?.message || err}`);
+        });
       },
+    },
+    {
+      tooltip: '',
+      icon: loadThumbarIcon(`thumb-sep-${theme}.png`),
+      flags: ['noninteractive', 'nobackground'],
+      click: () => {},
     },
     {
       tooltip: ancTooltip,
       icon: loadThumbarIcon(ancIcon),
-      flags,
+      flags: deviceFlags,
       click: () => {
+        logShell('thumbar click: cycleNcAsm');
         void rpcCall('cycleNcAsm')
           .then(() => rpcCall('getSnapshot'))
-          .then((s) => announceSnapshotNcAsm(s))
-          .catch(() => emitShellAnnouncement('Setting not applied', 'error'));
+          .then((s) => {
+            if (s) {
+              latestSnapshot = s;
+              updateThumbarButtons(s, true);
+            }
+            announceSnapshotNcAsm(s);
+          })
+          .catch((err) => {
+            logShell(`thumbar cycleNcAsm error: ${err?.message || err}`);
+            emitShellAnnouncement('Setting not applied', 'error');
+          });
       },
     },
     {
       tooltip: saverTooltip,
       icon: loadThumbarIcon(saverIcon),
-      flags,
+      flags: deviceFlags,
       click: () => {
         const nextEnabled = !(latestSnapshot?.batterySaver?.enabled === true);
+        logShell(`thumbar click: setBatterySaverMode -> ${nextEnabled}`);
         void rpcCall('setBatterySaverMode', { enabled: nextEnabled })
-          .then((s) =>
+          .then((s) => {
+            if (s) {
+              latestSnapshot = s;
+              updateThumbarButtons(s, true);
+            }
             emitShellAnnouncement(
               s?.batterySaver?.enabled
                 ? 'Battery saver on'
                 : 'Battery saver off. Previous settings restored',
               s?.batterySaver?.enabled ? 'on' : 'disabled',
-            ),
-          )
-          .catch(() => emitShellAnnouncement('Setting not applied', 'error'));
+            );
+          })
+          .catch((err) => {
+            logShell(`thumbar setBatterySaverMode error: ${err?.message || err}`);
+            emitShellAnnouncement('Setting not applied', 'error');
+          });
       },
     },
   ];
@@ -555,18 +628,23 @@ function updateThumbarButtons(snap, force = false) {
   try {
     const ok = mainWindow.setThumbarButtons(buttons);
     if (ok) {
+      lastThumbarKey = key;
       thumbarRetryCount = 0;
+      logShell(
+        `thumbar updated ok=true ready=${isReady} playing=${isPlaying} anc=${ncKind} saver=${saverOn}`,
+      );
     } else if (!thumbarRetryTimer && thumbarRetryCount < 5) {
       // Explorer may not have finished registering TaskbarButtonCreated yet; retry with backoff
       thumbarRetryCount += 1;
       const delayMs = 200 * thumbarRetryCount;
+      logShell(`thumbar update returned false (attempt ${thumbarRetryCount}), retrying in ${delayMs}ms`);
       thumbarRetryTimer = setTimeout(() => {
         thumbarRetryTimer = null;
         updateThumbarButtons(latestSnapshot, true);
       }, delayMs);
     }
-  } catch {
-    // ignore transient Windows taskbar shell errors
+  } catch (err) {
+    logShell(`thumbar exception: ${err?.message || err}`);
   }
 }
 
@@ -711,7 +789,11 @@ function createMainWindow() {
 // Single generic IPC bridge forwarding directly to pure-Rust canopy-engine
 ipcMain.handle('canopy:rpc', async (_event, method, params) => {
   const res = await rpcCall(method, params);
-  if (method === 'getPreferences' && res && typeof res === 'object') {
+  if (method === 'getSnapshot' && res && typeof res === 'object') {
+    latestSnapshot = res;
+    updateTrayState(res);
+    updateThumbarButtons(res);
+  } else if (method === 'getPreferences' && res && typeof res === 'object') {
     const osStartup = readOsLoginItemEnabled();
     if (osStartup !== null) {
       res.launchOnStartup = osStartup;
@@ -754,6 +836,10 @@ app.on('before-quit', () => {
   if (thumbarRetryTimer) {
     clearTimeout(thumbarRetryTimer);
     thumbarRetryTimer = null;
+  }
+  if (thumbarOptimisticTimer) {
+    clearTimeout(thumbarOptimisticTimer);
+    thumbarOptimisticTimer = null;
   }
   globalShortcut.unregisterAll();
   if (engineProc && !engineProc.killed) {

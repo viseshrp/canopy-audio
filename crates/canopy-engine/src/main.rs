@@ -1023,42 +1023,54 @@ impl EngineState {
                     params.get("op").cloned().unwrap_or(Value::Null),
                 )
                 .map_err(|e| e.to_string())?;
-                let sess = self.active_session().await?;
-                let snap = sess.snapshot().await;
-                let hint = snap
-                    .identity
-                    .as_ref()
-                    .map(|i| i.model_name.clone())
-                    .filter(|s| !s.is_empty());
+                let maybe_sess = self.session.read().await.clone();
+                if let Some(sess) = maybe_sess {
+                    let snap = sess.snapshot().await;
+                    let hint = snap
+                        .identity
+                        .as_ref()
+                        .map(|i| i.model_name.clone())
+                        .filter(|s| !s.is_empty());
 
-                // Route directly to the winning local Windows SMTC player when a local desktop
-                // session owns playback (preventing Windows AVRCP from forwarding controls to
-                // remote Spotify Connect). Fall back to MDR 0xA4 on macOS or Multipoint phone.
-                let handled_by_os = if !remote_multipoint_device_is_playing(&snap) {
-                    tokio::task::spawn_blocking(move || {
-                        os_bridge::send_os_media_control(op, hint.as_deref())
+                    // Route directly to the winning local Windows SMTC player when a local desktop
+                    // session owns playback (preventing Windows AVRCP from forwarding controls to
+                    // remote Spotify Connect). Fall back to MDR 0xA4 on macOS or Multipoint phone.
+                    let handled_by_os = if !remote_multipoint_device_is_playing(&snap) {
+                        tokio::task::spawn_blocking(move || {
+                            os_bridge::send_os_media_control(op, hint.as_deref())
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
+
+                    if !handled_by_os {
+                        sess.send_playback_control(op)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+
+                    // Refresh live SMTC metadata (or MDR fallback) shortly after track skip / play-pause
+                    tokio::spawn(async move {
+                        for delay_ms in [250u64, 800u64] {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            if !sync_os_media_to_session(&sess).await {
+                                sess.refresh_playback_metadata().await;
+                            }
+                        }
+                    });
+                } else {
+                    // Allow local desktop SMTC transport controls even while headphones are disconnected
+                    let handled_by_os = tokio::task::spawn_blocking(move || {
+                        os_bridge::send_os_media_control(op, None)
                     })
                     .await
-                    .unwrap_or(false)
-                } else {
-                    false
-                };
-
-                if !handled_by_os {
-                    sess.send_playback_control(op)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-
-                // Refresh live SMTC metadata (or MDR fallback) shortly after track skip / play-pause
-                tokio::spawn(async move {
-                    for delay_ms in [300u64, 900u64] {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        if !sync_os_media_to_session(&sess).await {
-                            sess.refresh_playback_metadata().await;
-                        }
+                    .unwrap_or(false);
+                    if !handled_by_os {
+                        return Err("No active media session or headphone connection".to_string());
                     }
-                });
+                }
                 Ok(Value::Null)
             }
             "listLocalEqProfiles" => {

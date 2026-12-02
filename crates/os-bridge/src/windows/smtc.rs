@@ -389,8 +389,30 @@ pub fn send_os_media_control(op: PlaybackOperation, device_name_hint: Option<&st
         return false;
     };
     let res = match op {
-        PlaybackOperation::Play => sess.TryPlayAsync().ok().and_then(|a| a.get().ok()),
-        PlaybackOperation::Pause => sess.TryPauseAsync().ok().and_then(|a| a.get().ok()),
+        PlaybackOperation::Play => {
+            let direct = sess
+                .TryPlayAsync()
+                .ok()
+                .and_then(|a| a.get().ok())
+                .unwrap_or(false);
+            if direct {
+                Some(true)
+            } else {
+                sess.TryTogglePlayPauseAsync().ok().and_then(|a| a.get().ok())
+            }
+        }
+        PlaybackOperation::Pause => {
+            let direct = sess
+                .TryPauseAsync()
+                .ok()
+                .and_then(|a| a.get().ok())
+                .unwrap_or(false);
+            if direct {
+                Some(true)
+            } else {
+                sess.TryTogglePlayPauseAsync().ok().and_then(|a| a.get().ok())
+            }
+        }
         PlaybackOperation::Next => sess.TrySkipNextAsync().ok().and_then(|a| a.get().ok()),
         PlaybackOperation::Previous => sess.TrySkipPreviousAsync().ok().and_then(|a| a.get().ok()),
     };
