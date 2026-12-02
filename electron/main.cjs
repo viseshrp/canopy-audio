@@ -5,6 +5,10 @@ const { spawn } = require('node:child_process');
 const readline = require('node:readline');
 
 const APP_NAME = 'Canopy Audio';
+const APP_ID = 'io.canopyaudio.desktop';
+if (process.platform === 'win32') {
+  app.setAppUserModelId(APP_ID);
+}
 let mainWindow = null;
 let tray = null;
 let engineProc = null;
@@ -112,6 +116,7 @@ function startEngine() {
       if (msg.event === 'state-changed') {
         latestSnapshot = msg.payload;
         updateTrayState(msg.payload);
+        updateThumbarButtons(msg.payload);
       }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send(msg.event, msg.payload);
@@ -422,6 +427,146 @@ function applyTitleBarTheme(themePref) {
   }
 }
 
+let thumbarIconCache = new Map();
+let lastThumbarKey = '';
+let thumbarRetryTimer = null;
+let thumbarRetryCount = 0;
+let latestThemePref = 'system';
+
+function loadThumbarIcon(filename) {
+  if (thumbarIconCache.has(filename)) {
+    return thumbarIconCache.get(filename);
+  }
+  const fullPath = resolveIconPath(filename);
+  const img = fullPath ? nativeImage.createFromPath(fullPath) : nativeImage.createEmpty();
+  thumbarIconCache.set(filename, img);
+  return img;
+}
+
+function updateThumbarButtons(snap, force = false) {
+  if (process.platform !== 'win32') return;
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
+
+  const isReady = snap?.connectionState === 'ready';
+  const isPlaying = snap?.playback?.isPlaying === true;
+  const trackTitle = (snap?.playback?.trackTitle || '').trim();
+  const ncKind = snap?.ncAsm?.kind || 'off';
+  const ambLevel = snap?.ncAsm?.kind === 'ambient' ? snap.ncAsm.level : 20;
+  const saverOn = snap?.batterySaver?.enabled === true;
+  const theme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+
+  const key = `${isReady}|${isPlaying}|${trackTitle}|${ncKind}|${ambLevel}|${saverOn}|${theme}`;
+  if (!force && key === lastThumbarKey) return;
+  lastThumbarKey = key;
+
+  const flags = isReady ? ['enabled'] : ['disabled'];
+  const playTooltip = !isReady
+    ? 'Play / Pause (Connect headphones)'
+    : isPlaying
+      ? trackTitle
+        ? `Pause — ${trackTitle}`
+        : 'Pause'
+      : trackTitle
+        ? `Play — ${trackTitle}`
+        : 'Play';
+
+  let ancIcon = `thumb-anc-off-${theme}.png`;
+  let ancTooltip = 'Noise Control Off · Click for ANC';
+  if (!isReady) {
+    ancTooltip = 'Noise Control (Connect headphones)';
+  } else if (ncKind === 'anc_full' || ncKind === 'anc_wind') {
+    ancIcon = 'thumb-anc-full.png';
+    ancTooltip =
+      ncKind === 'anc_wind'
+        ? 'Wind Noise Reduction · Click for Ambient Sound'
+        : 'ANC Full · Click for Ambient Sound';
+  } else if (ncKind === 'ambient') {
+    ancIcon = 'thumb-anc-ambient.png';
+    ancTooltip = `Ambient Sound (Level ${ambLevel}) · Click to turn Off`;
+  }
+
+  const saverIcon = saverOn ? 'thumb-saver-on.png' : `thumb-saver-off-${theme}.png`;
+  const saverTooltip = !isReady
+    ? 'Battery Saver (Connect headphones)'
+    : saverOn
+      ? 'Battery Saver ON · Click to restore settings'
+      : 'Battery Saver OFF · Click for minimal power';
+
+  const buttons = [
+    {
+      tooltip: isReady ? 'Previous Track' : 'Previous Track (Connect headphones)',
+      icon: loadThumbarIcon(`thumb-prev-${theme}.png`),
+      flags,
+      click: () => {
+        void rpcCall('sendPlaybackControl', { op: 'previous' }).catch(() => {});
+      },
+    },
+    {
+      tooltip: playTooltip,
+      icon: loadThumbarIcon(isPlaying ? `thumb-pause-${theme}.png` : `thumb-play-${theme}.png`),
+      flags,
+      click: () => {
+        const op = latestSnapshot?.playback?.isPlaying === true ? 'pause' : 'play';
+        void rpcCall('sendPlaybackControl', { op }).catch(() => {});
+      },
+    },
+    {
+      tooltip: isReady ? 'Next Track' : 'Next Track (Connect headphones)',
+      icon: loadThumbarIcon(`thumb-next-${theme}.png`),
+      flags,
+      click: () => {
+        void rpcCall('sendPlaybackControl', { op: 'next' }).catch(() => {});
+      },
+    },
+    {
+      tooltip: ancTooltip,
+      icon: loadThumbarIcon(ancIcon),
+      flags,
+      click: () => {
+        void rpcCall('cycleNcAsm')
+          .then(() => rpcCall('getSnapshot'))
+          .then((s) => announceSnapshotNcAsm(s))
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error'));
+      },
+    },
+    {
+      tooltip: saverTooltip,
+      icon: loadThumbarIcon(saverIcon),
+      flags,
+      click: () => {
+        const nextEnabled = !(latestSnapshot?.batterySaver?.enabled === true);
+        void rpcCall('setBatterySaverMode', { enabled: nextEnabled })
+          .then((s) =>
+            emitShellAnnouncement(
+              s?.batterySaver?.enabled
+                ? 'Battery saver on'
+                : 'Battery saver off. Previous settings restored',
+              s?.batterySaver?.enabled ? 'on' : 'disabled',
+            ),
+          )
+          .catch(() => emitShellAnnouncement('Setting not applied', 'error'));
+      },
+    },
+  ];
+
+  try {
+    const ok = mainWindow.setThumbarButtons(buttons);
+    if (ok) {
+      thumbarRetryCount = 0;
+    } else if (!thumbarRetryTimer && thumbarRetryCount < 5) {
+      // Explorer may not have finished registering TaskbarButtonCreated yet; retry with backoff
+      thumbarRetryCount += 1;
+      const delayMs = 200 * thumbarRetryCount;
+      thumbarRetryTimer = setTimeout(() => {
+        thumbarRetryTimer = null;
+        updateThumbarButtons(latestSnapshot, true);
+      }, delayMs);
+    }
+  } catch {
+    // ignore transient Windows taskbar shell errors
+  }
+}
+
 function createMainWindow() {
   const iconPath =
     resolveIconPath(process.platform === 'win32' ? 'icon.ico' : 'icon.png') ||
@@ -459,6 +604,15 @@ function createMainWindow() {
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();
     mainWindow.focus();
+    updateThumbarButtons(latestSnapshot, true);
+  });
+
+  // Re-attach Windows taskbar thumbnail toolbar whenever window returns from system tray
+  mainWindow.on('show', () => {
+    setTimeout(() => updateThumbarButtons(latestSnapshot, true), 60);
+  });
+  mainWindow.on('restore', () => {
+    setTimeout(() => updateThumbarButtons(latestSnapshot, true), 60);
   });
 
   // Closing the window hides cleanly to system tray (Quit from tray exits fully)
@@ -482,8 +636,9 @@ function createMainWindow() {
 ipcMain.handle('canopy:rpc', async (_event, method, params) => {
   const res = await rpcCall(method, params);
   if (method === 'savePreferences' && params?.prefs) {
+    latestThemePref = params.prefs.themePreference || 'system';
     registerGlobalHotkeys(params.prefs);
-    applyTitleBarTheme(params.prefs.themePreference);
+    applyTitleBarTheme(latestThemePref);
   }
   return res;
 });
@@ -493,10 +648,16 @@ app.whenReady().then(async () => {
   setupTray();
   createMainWindow();
 
+  nativeTheme.on('updated', () => {
+    applyTitleBarTheme(latestThemePref);
+    updateThumbarButtons(latestSnapshot, true);
+  });
+
   try {
     const prefs = await rpcCall('getPreferences');
+    latestThemePref = prefs?.themePreference || 'system';
     registerGlobalHotkeys(prefs);
-    applyTitleBarTheme(prefs?.themePreference);
+    applyTitleBarTheme(latestThemePref);
   } catch {
     // defaults handled by engine
   }
@@ -511,6 +672,10 @@ app.on('before-quit', () => {
   if (engineRestartTimer) {
     clearTimeout(engineRestartTimer);
     engineRestartTimer = null;
+  }
+  if (thumbarRetryTimer) {
+    clearTimeout(thumbarRetryTimer);
+    thumbarRetryTimer = null;
   }
   globalShortcut.unregisterAll();
   if (engineProc && !engineProc.killed) {

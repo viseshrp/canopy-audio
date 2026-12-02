@@ -87,11 +87,11 @@ jobs:
             native_test: true
           - id: macos-x64
             label: macOS (Intel x64)
-            os: macos-15
+            os: macos-15-intel
             rust_target: x86_64-apple-darwin
             engine_name: canopy-engine
             dist_cmd: npm run dist:mac:x64
-            native_test: false
+            native_test: true
 
     runs-on: ${{ matrix.os }}
 
