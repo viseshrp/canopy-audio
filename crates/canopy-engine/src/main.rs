@@ -346,6 +346,21 @@ impl EngineState {
                 })
             };
 
+            // Flip state and broadcast immediately so the UI & Windows taskbar leaf update
+            // live (<10ms) instead of staying stale across up to 7 sequential Bluetooth writes.
+            let next_bs = BatterySaverState {
+                enabled: true,
+                auto_enable_below_percent: current_bs.auto_enable_below_percent,
+                triggered_automatically,
+                saved_settings: backup.clone(),
+            };
+            {
+                let mut guard = self.battery_saver.write().await;
+                *guard = next_bs.clone();
+            }
+            let early_snap = self.snapshot().await;
+            self.emit_snapshot(&early_snap).await;
+
             let mut failures: Vec<String> = Vec::new();
             let mut attempted = 0usize;
 
@@ -396,18 +411,19 @@ impl EngineState {
             }
 
             if attempted > 0 && failures.len() == attempted {
+                // Roll back optimistic state if every hardware write failed
+                {
+                    let mut guard = self.battery_saver.write().await;
+                    *guard = current_bs;
+                }
+                let rolled_back = self.snapshot().await;
+                self.emit_snapshot(&rolled_back).await;
                 return Err(format!(
                     "Failed to apply Battery Saver settings: {}",
                     failures.join("; ")
                 ));
             }
 
-            let next_bs = BatterySaverState {
-                enabled: true,
-                auto_enable_below_percent: current_bs.auto_enable_below_percent,
-                triggered_automatically,
-                saved_settings: backup,
-            };
             self.persist_battery_saver_state(next_bs).await?;
             let confirmed = self.snapshot().await;
             self.emit_snapshot(&confirmed).await;
@@ -419,6 +435,20 @@ impl EngineState {
             if !triggered_automatically {
                 self.auto_battery_saver_armed.store(false, Ordering::SeqCst);
             }
+            // Flip UI & taskbar state immediately while saved settings restore over Bluetooth
+            let next_bs = BatterySaverState {
+                enabled: false,
+                auto_enable_below_percent: current_bs.auto_enable_below_percent,
+                triggered_automatically: false,
+                saved_settings: None,
+            };
+            {
+                let mut guard = self.battery_saver.write().await;
+                *guard = next_bs.clone();
+            }
+            let early_snap = self.snapshot().await;
+            self.emit_snapshot(&early_snap).await;
+
             let mut failures: Vec<String> = Vec::new();
 
             if let Some(backup) = current_bs.saved_settings.clone() {
@@ -487,12 +517,6 @@ impl EngineState {
                 }
             }
 
-            let next_bs = BatterySaverState {
-                enabled: false,
-                auto_enable_below_percent: current_bs.auto_enable_below_percent,
-                triggered_automatically: false,
-                saved_settings: None,
-            };
             self.persist_battery_saver_state(next_bs).await?;
             let confirmed = self.snapshot().await;
             self.emit_snapshot(&confirmed).await;

@@ -444,7 +444,13 @@ let lastThumbarKey = '';
 let thumbarRetryTimer = null;
 let thumbarRetryCount = 0;
 let thumbarOptimisticPlaying = null;
-let thumbarOptimisticTimer = null;
+let thumbarOptimisticPlayingTimer = null;
+let thumbarOptimisticAnc = null;
+let thumbarOptimisticAncTimer = null;
+let thumbarOptimisticSaver = null;
+let thumbarOptimisticSaverTimer = null;
+let thumbarPulseButton = null;
+let thumbarPulseTimer = null;
 let latestThemePref = 'system';
 
 function loadThumbarIcon(filename) {
@@ -459,12 +465,49 @@ function loadThumbarIcon(filename) {
 
 function setOptimisticPlaying(nextPlaying) {
   thumbarOptimisticPlaying = nextPlaying;
-  if (thumbarOptimisticTimer) clearTimeout(thumbarOptimisticTimer);
-  thumbarOptimisticTimer = setTimeout(() => {
-    thumbarOptimisticTimer = null;
+  if (thumbarOptimisticPlayingTimer) clearTimeout(thumbarOptimisticPlayingTimer);
+  thumbarOptimisticPlayingTimer = setTimeout(() => {
+    thumbarOptimisticPlayingTimer = null;
     thumbarOptimisticPlaying = null;
     updateThumbarButtons(latestSnapshot, true);
   }, 1600);
+}
+
+function setOptimisticAnc(nextKind) {
+  thumbarOptimisticAnc = nextKind;
+  if (thumbarOptimisticAncTimer) clearTimeout(thumbarOptimisticAncTimer);
+  thumbarOptimisticAncTimer = setTimeout(() => {
+    thumbarOptimisticAncTimer = null;
+    thumbarOptimisticAnc = null;
+    updateThumbarButtons(latestSnapshot, true);
+  }, 3000);
+}
+
+function setOptimisticSaver(nextEnabled) {
+  thumbarOptimisticSaver = nextEnabled;
+  if (thumbarOptimisticSaverTimer) clearTimeout(thumbarOptimisticSaverTimer);
+  thumbarOptimisticSaverTimer = setTimeout(() => {
+    thumbarOptimisticSaverTimer = null;
+    thumbarOptimisticSaver = null;
+    updateThumbarButtons(latestSnapshot, true);
+  }, 9000);
+}
+
+function pulseThumbarButton(which) {
+  thumbarPulseButton = which;
+  if (thumbarPulseTimer) clearTimeout(thumbarPulseTimer);
+  updateThumbarButtons(latestSnapshot, true);
+  thumbarPulseTimer = setTimeout(() => {
+    thumbarPulseTimer = null;
+    thumbarPulseButton = null;
+    updateThumbarButtons(latestSnapshot, true);
+  }, 240);
+}
+
+function predictNextAncKind(currentKind) {
+  if (currentKind === 'anc_full' || currentKind === 'anc_wind') return 'ambient';
+  if (currentKind === 'ambient') return 'off';
+  return 'anc_full';
 }
 
 function updateThumbarButtons(snap, force = false) {
@@ -475,19 +518,43 @@ function updateThumbarButtons(snap, force = false) {
   const livePlaying = snap?.playback?.isPlaying === true;
   if (thumbarOptimisticPlaying !== null && livePlaying === thumbarOptimisticPlaying) {
     thumbarOptimisticPlaying = null;
-    if (thumbarOptimisticTimer) {
-      clearTimeout(thumbarOptimisticTimer);
-      thumbarOptimisticTimer = null;
+    if (thumbarOptimisticPlayingTimer) {
+      clearTimeout(thumbarOptimisticPlayingTimer);
+      thumbarOptimisticPlayingTimer = null;
     }
   }
   const isPlaying = thumbarOptimisticPlaying !== null ? thumbarOptimisticPlaying : livePlaying;
-  const trackTitle = (snap?.playback?.trackTitle || '').trim();
-  const ncKind = snap?.ncAsm?.kind || 'off';
-  const ambLevel = snap?.ncAsm?.kind === 'ambient' ? snap.ncAsm.level : 20;
-  const saverOn = snap?.batterySaver?.enabled === true;
-  const theme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
 
-  const key = `${isReady}|${isPlaying}|${trackTitle}|${ncKind}|${ambLevel}|${saverOn}|${theme}`;
+  const liveNcKind = snap?.ncAsm?.kind || 'off';
+  if (
+    thumbarOptimisticAnc !== null &&
+    (liveNcKind === thumbarOptimisticAnc ||
+      (thumbarOptimisticAnc === 'anc_full' && liveNcKind === 'anc_wind'))
+  ) {
+    thumbarOptimisticAnc = null;
+    if (thumbarOptimisticAncTimer) {
+      clearTimeout(thumbarOptimisticAncTimer);
+      thumbarOptimisticAncTimer = null;
+    }
+  }
+  const ncKind = thumbarOptimisticAnc !== null ? thumbarOptimisticAnc : liveNcKind;
+
+  const liveSaverOn = snap?.batterySaver?.enabled === true;
+  if (thumbarOptimisticSaver !== null && liveSaverOn === thumbarOptimisticSaver) {
+    thumbarOptimisticSaver = null;
+    if (thumbarOptimisticSaverTimer) {
+      clearTimeout(thumbarOptimisticSaverTimer);
+      thumbarOptimisticSaverTimer = null;
+    }
+  }
+  const saverOn = thumbarOptimisticSaver !== null ? thumbarOptimisticSaver : liveSaverOn;
+
+  const trackTitle = (snap?.playback?.trackTitle || '').trim();
+  const ambLevel = snap?.ncAsm?.kind === 'ambient' ? snap.ncAsm.level : 20;
+  const theme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+  const pulse = thumbarPulseButton || '';
+
+  const key = `${isReady}|${isPlaying}|${trackTitle}|${ncKind}|${ambLevel}|${saverOn}|${theme}|${pulse}`;
   if (!force && key === lastThumbarKey) return;
 
   // CRITICAL: Electron's TaskbarHost::GetThumbarButtonFlags (taskbar_host.cc) rejects
@@ -529,10 +596,11 @@ function updateThumbarButtons(snap, force = false) {
   const buttons = [
     {
       tooltip: 'Previous Track',
-      icon: loadThumbarIcon(`thumb-prev-${theme}.png`),
+      icon: loadThumbarIcon(pulse === 'prev' ? 'thumb-prev-active.png' : `thumb-prev-${theme}.png`),
       flags: mediaFlags,
       click: () => {
         logShell('thumbar click: previous');
+        pulseThumbarButton('prev');
         void rpcCall('sendPlaybackControl', { op: 'previous' }).catch((err) => {
           logShell(`thumbar previous error: ${err?.message || err}`);
         });
@@ -561,10 +629,11 @@ function updateThumbarButtons(snap, force = false) {
     },
     {
       tooltip: 'Next Track',
-      icon: loadThumbarIcon(`thumb-next-${theme}.png`),
+      icon: loadThumbarIcon(pulse === 'next' ? 'thumb-next-active.png' : `thumb-next-${theme}.png`),
       flags: mediaFlags,
       click: () => {
         logShell('thumbar click: next');
+        pulseThumbarButton('next');
         void rpcCall('sendPlaybackControl', { op: 'next' }).catch((err) => {
           logShell(`thumbar next error: ${err?.message || err}`);
         });
@@ -581,10 +650,22 @@ function updateThumbarButtons(snap, force = false) {
       icon: loadThumbarIcon(ancIcon),
       flags: deviceFlags,
       click: () => {
-        logShell('thumbar click: cycleNcAsm');
+        const curAnc = thumbarOptimisticAnc ?? (latestSnapshot?.ncAsm?.kind || 'off');
+        const nextAnc = predictNextAncKind(curAnc);
+        logShell(`thumbar click: cycleNcAsm (${curAnc} -> ${nextAnc})`);
+        setOptimisticAnc(nextAnc);
+        if (nextAnc !== 'off' && (thumbarOptimisticSaver ?? latestSnapshot?.batterySaver?.enabled)) {
+          setOptimisticSaver(false);
+        }
+        updateThumbarButtons(latestSnapshot, true);
         void rpcCall('cycleNcAsm')
           .then(() => rpcCall('getSnapshot'))
           .then((s) => {
+            thumbarOptimisticAnc = null;
+            if (thumbarOptimisticAncTimer) {
+              clearTimeout(thumbarOptimisticAncTimer);
+              thumbarOptimisticAncTimer = null;
+            }
             if (s) {
               latestSnapshot = s;
               updateThumbarButtons(s, true);
@@ -593,6 +674,8 @@ function updateThumbarButtons(snap, force = false) {
           })
           .catch((err) => {
             logShell(`thumbar cycleNcAsm error: ${err?.message || err}`);
+            thumbarOptimisticAnc = null;
+            updateThumbarButtons(latestSnapshot, true);
             emitShellAnnouncement('Setting not applied', 'error');
           });
       },
@@ -602,10 +685,30 @@ function updateThumbarButtons(snap, force = false) {
       icon: loadThumbarIcon(saverIcon),
       flags: deviceFlags,
       click: () => {
-        const nextEnabled = !(latestSnapshot?.batterySaver?.enabled === true);
+        const currentlySaver =
+          thumbarOptimisticSaver !== null
+            ? thumbarOptimisticSaver
+            : latestSnapshot?.batterySaver?.enabled === true;
+        const nextEnabled = !currentlySaver;
         logShell(`thumbar click: setBatterySaverMode -> ${nextEnabled}`);
+        // Flip the leaf color immediately (<5ms) while the 6-7 Bluetooth commands apply
+        setOptimisticSaver(nextEnabled);
+        if (nextEnabled) {
+          setOptimisticAnc('off');
+        }
+        updateThumbarButtons(latestSnapshot, true);
         void rpcCall('setBatterySaverMode', { enabled: nextEnabled })
           .then((s) => {
+            thumbarOptimisticSaver = null;
+            if (thumbarOptimisticSaverTimer) {
+              clearTimeout(thumbarOptimisticSaverTimer);
+              thumbarOptimisticSaverTimer = null;
+            }
+            thumbarOptimisticAnc = null;
+            if (thumbarOptimisticAncTimer) {
+              clearTimeout(thumbarOptimisticAncTimer);
+              thumbarOptimisticAncTimer = null;
+            }
             if (s) {
               latestSnapshot = s;
               updateThumbarButtons(s, true);
@@ -619,6 +722,9 @@ function updateThumbarButtons(snap, force = false) {
           })
           .catch((err) => {
             logShell(`thumbar setBatterySaverMode error: ${err?.message || err}`);
+            thumbarOptimisticSaver = null;
+            thumbarOptimisticAnc = null;
+            updateThumbarButtons(latestSnapshot, true);
             emitShellAnnouncement('Setting not applied', 'error');
           });
       },
@@ -837,9 +943,21 @@ app.on('before-quit', () => {
     clearTimeout(thumbarRetryTimer);
     thumbarRetryTimer = null;
   }
-  if (thumbarOptimisticTimer) {
-    clearTimeout(thumbarOptimisticTimer);
-    thumbarOptimisticTimer = null;
+  if (thumbarOptimisticPlayingTimer) {
+    clearTimeout(thumbarOptimisticPlayingTimer);
+    thumbarOptimisticPlayingTimer = null;
+  }
+  if (thumbarOptimisticAncTimer) {
+    clearTimeout(thumbarOptimisticAncTimer);
+    thumbarOptimisticAncTimer = null;
+  }
+  if (thumbarOptimisticSaverTimer) {
+    clearTimeout(thumbarOptimisticSaverTimer);
+    thumbarOptimisticSaverTimer = null;
+  }
+  if (thumbarPulseTimer) {
+    clearTimeout(thumbarPulseTimer);
+    thumbarPulseTimer = null;
   }
   globalShortcut.unregisterAll();
   if (engineProc && !engineProc.killed) {
