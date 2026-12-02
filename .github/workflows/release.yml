@@ -78,7 +78,9 @@ jobs:
             $ErrorActionPreference = "Continue"
             try {
               & gh release view $candidateTag 1>$null 2>$null
-              return ($LASTEXITCODE -eq 0)
+              $exists = ($LASTEXITCODE -eq 0)
+              $global:LASTEXITCODE = 0
+              return $exists
             } finally {
               $ErrorActionPreference = $prevEap
             }
@@ -173,6 +175,7 @@ jobs:
           "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "skip=$skip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Resolved GitHub release: tag=$tag version=$version draft=$draft prerelease=$prerelease skip=$skip"
+          exit 0
 
   build:
     name: Build ${{ matrix.label }}
