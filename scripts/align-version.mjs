@@ -32,9 +32,17 @@ if (!updated.includes(`version = "${version}"`)) {
 }
 fs.writeFileSync('Cargo.toml', updated, 'utf8');
 
-// 3. Refresh ONLY local workspace crate entries in Cargo.lock offline (zero third-party drift)
-execFileSync('cargo', ['update', '--workspace', '--offline'], {
-  stdio: 'inherit',
-});
+// 3. Update ONLY the 3 local workspace crate entries in Cargo.lock directly
+//    (deterministic, instant, works before crates.io index exists, zero third-party drift)
+let cargoLock = fs.readFileSync('Cargo.lock', 'utf8');
+for (const pkg of ['canopy-engine', 'mdr-core', 'os-bridge']) {
+  const re = new RegExp(`(name = "${pkg}"\\r?\\nversion = ")[^"]+(")`);
+  if (!re.test(cargoLock)) {
+    console.error(`Failed to locate workspace package "${pkg}" in Cargo.lock`);
+    process.exit(1);
+  }
+  cargoLock = cargoLock.replace(re, `$1${version}$2`);
+}
+fs.writeFileSync('Cargo.lock', cargoLock, 'utf8');
 
 console.log(`Aligned npm and Cargo workspace versions to ${version}`);
