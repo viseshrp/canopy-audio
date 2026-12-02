@@ -1,0 +1,40 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+
+const version = (process.argv[2] || process.env.RELEASE_VERSION || '').trim();
+if (!/^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$/.test(version)) {
+  console.error(`Invalid SemVer version: "${version}"`);
+  process.exit(1);
+}
+
+// 1. Align package.json & package-lock.json
+if (process.platform === 'win32') {
+  execFileSync(
+    'cmd.exe',
+    ['/d', '/s', '/c', `npm version --no-git-tag-version --allow-same-version ${version}`],
+    { stdio: 'inherit' },
+  );
+} else {
+  execFileSync('npm', ['version', '--no-git-tag-version', '--allow-same-version', version], {
+    stdio: 'inherit',
+  });
+}
+
+// 2. Align Cargo.toml [workspace.package] version
+const cargoToml = fs.readFileSync('Cargo.toml', 'utf8');
+const updated = cargoToml.replace(
+  /(\[workspace\.package\][\s\S]*?version\s*=\s*")[^"]+(")/,
+  `$1${version}$2`,
+);
+if (!updated.includes(`version = "${version}"`)) {
+  console.error('Failed to update [workspace.package] version in Cargo.toml');
+  process.exit(1);
+}
+fs.writeFileSync('Cargo.toml', updated, 'utf8');
+
+// 3. Refresh ONLY local workspace crate entries in Cargo.lock offline (zero third-party drift)
+execFileSync('cargo', ['update', '--workspace', '--offline'], {
+  stdio: 'inherit',
+});
+
+console.log(`Aligned npm and Cargo workspace versions to ${version}`);

@@ -2,13 +2,16 @@ name: Release (Windows & macOS)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish on GitHub (e.g. v0.1.0)"
-        required: true
+        description: "Optional explicit release tag (leave empty to auto-increment next patch version)"
+        required: false
+        default: ""
         type: string
       draft:
         description: "Create as a draft GitHub Release"
@@ -22,7 +25,7 @@ on:
         type: boolean
 
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.tag }}
+  group: release-pipeline
   cancel-in-progress: false
 
 permissions:
@@ -37,23 +40,129 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       draft: ${{ steps.meta.outputs.draft }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      skip: ${{ steps.meta.outputs.skip }}
     steps:
-      - name: Validate and resolve tag metadata
+      - name: Checkout repository (full tags)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve or auto-increment SemVer release tag
         id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $tag = "${{ inputs.tag }}".Trim()
-            $draft = "${{ inputs.draft }}".ToLowerInvariant()
-            $prerelease = "${{ inputs.prerelease }}".ToLowerInvariant()
-          } else {
-            $tag = $env:GITHUB_REF_NAME.Trim()
-            $draft = "false"
+          $ErrorActionPreference = "Stop"
+
+          function Parse-SemVer([string]$v) {
+            if ($v -match '^v?([0-9]+)\.([0-9]+)\.([0-9]+)$') {
+              return [PSCustomObject]@{
+                Major = [int]$Matches[1]
+                Minor = [int]$Matches[2]
+                Patch = [int]$Matches[3]
+              }
+            }
+            return $null
+          }
+
+          function Compare-SemVer($a, $b) {
+            if ($a.Major -ne $b.Major) { return $a.Major.CompareTo($b.Major) }
+            if ($a.Minor -ne $b.Minor) { return $a.Minor.CompareTo($b.Minor) }
+            return $a.Patch.CompareTo($b.Patch)
+          }
+
+          function Test-ReleaseExists([string]$candidateTag) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+              & gh release view $candidateTag 1>$null 2>$null
+              return ($LASTEXITCODE -eq 0)
+            } finally {
+              $ErrorActionPreference = $prevEap
+            }
+          }
+
+          $eventName = "${{ github.event_name }}"
+          $refType = "${{ github.ref_type }}"
+          $refName = "$env:GITHUB_REF_NAME".Trim()
+          $inputTag = "${{ inputs.tag }}".Trim()
+          $draft = if ($eventName -eq "workflow_dispatch") { "${{ inputs.draft }}".ToLowerInvariant() } else { "false" }
+          $prerelease = if ($eventName -eq "workflow_dispatch") { "${{ inputs.prerelease }}".ToLowerInvariant() } else { "false" }
+          $skip = "false"
+          $tag = ""
+
+          if ($eventName -eq "workflow_dispatch" -and $inputTag -ne "") {
+            $tag = $inputTag
+          } elseif ($eventName -eq "push" -and $refType -eq "tag") {
+            $tag = $refName
             $prerelease = if ($tag.Contains("-")) { "true" } else { "false" }
+          } else {
+            # Auto-release for every commit or PR merge into main
+            $headTags = @(git tag --points-at HEAD --list "v*" | Where-Object { $_ -and $_.Trim() -ne "" })
+            $existingReleaseForHead = $false
+            foreach ($ht in $headTags) {
+              $htTrim = $ht.Trim()
+              if (Test-ReleaseExists $htTrim) {
+                Write-Host "HEAD already has published release $htTrim; skipping duplicate auto-release."
+                $tag = $htTrim
+                $existingReleaseForHead = $true
+                break
+              }
+            }
+
+            if ($existingReleaseForHead) {
+              $skip = "true"
+            } elseif ($headTags.Count -gt 0) {
+              # A v* tag points at HEAD but has no published release yet — reuse it cleanly
+              $tag = $headTags[0].Trim()
+              Write-Host "Reusing unpublished HEAD tag $tag"
+            } else {
+              # Compute next SemVer patch above all existing v* tags & published releases
+              $allTags = @(git tag --list "v*" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+              $maxVer = [PSCustomObject]@{ Major = 0; Minor = 1; Patch = 0 }
+              $hasAnyTag = $false
+              foreach ($t in $allTags) {
+                $sv = Parse-SemVer $t
+                if ($null -ne $sv) {
+                  if (-not $hasAnyTag -or (Compare-SemVer $sv $maxVer) -gt 0) {
+                    $maxVer = $sv
+                    $hasAnyTag = $true
+                  }
+                }
+              }
+
+              $nextVer = if ($hasAnyTag) {
+                [PSCustomObject]@{ Major = $maxVer.Major; Minor = $maxVer.Minor; Patch = ($maxVer.Patch + 1) }
+              } else {
+                $maxVer
+              }
+
+              # Honor manual major/minor bump in package.json if strictly higher than latest tag
+              $pkgJson = Get-Content "package.json" -Raw | ConvertFrom-Json
+              $pkgVer = Parse-SemVer ([string]$pkgJson.version)
+              if ($null -ne $pkgVer -and (Compare-SemVer $pkgVer $nextVer) -gt 0) {
+                $nextVer = $pkgVer
+              }
+
+              # Guarantee tag uniqueness against both git tags and GitHub releases
+              while ($true) {
+                $candidate = "v$($nextVer.Major).$($nextVer.Minor).$($nextVer.Patch)"
+                $existsGit = $allTags -contains $candidate
+                $existsRel = Test-ReleaseExists $candidate
+                if (-not $existsGit -and -not $existsRel) {
+                  $tag = $candidate
+                  break
+                }
+                $nextVer.Patch += 1
+              }
+              Write-Host "Auto-resolved next release tag for main commit ${{ github.sha }}: $tag"
+            }
           }
 
           if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
-            Write-Error "Release tag '$tag' must match SemVer starting with 'v' (e.g. v0.1.0)"
+            Write-Error "Release tag '$tag' must match SemVer starting with 'v' (e.g. v0.1.5)"
             exit 1
           }
 
@@ -62,11 +171,13 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "draft=$draft" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Resolved GitHub release: tag=$tag version=$version draft=$draft prerelease=$prerelease"
+          "skip=$skip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved GitHub release: tag=$tag version=$version draft=$draft prerelease=$prerelease skip=$skip"
 
   build:
     name: Build ${{ matrix.label }}
     needs: resolve-tag
+    if: needs.resolve-tag.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -116,8 +227,10 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Align package version with release tag
-        run: npm version --no-git-tag-version --allow-same-version "${{ needs.resolve-tag.outputs.version }}"
+      - name: Align npm and Cargo workspace versions with release tag
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-tag.outputs.version }}
+        run: node scripts/align-version.mjs
 
       - name: Run Rust workspace unit tests
         if: matrix.native_test
@@ -179,6 +292,7 @@ jobs:
   publish-github-release:
     name: Publish GitHub Release (Win & macOS)
     needs: [resolve-tag, build]
+    if: needs.resolve-tag.outputs.skip != 'true'
     runs-on: windows-latest
 
     steps:
