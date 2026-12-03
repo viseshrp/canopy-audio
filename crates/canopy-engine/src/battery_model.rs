@@ -715,11 +715,17 @@ impl FittedBatteryModel {
         session_state: &mut Option<LiveSessionEstimatorState>,
         now_ms: u64,
     ) -> BatteryForecast {
-        let current_phi = extract_feature_vec(snap);
+        let is_connected =
+            snap.connection_state == mdr_core::ConnectionState::Ready || snap.battery_percent.is_some();
+        let current_phi = if is_connected {
+            extract_feature_vec(snap)
+        } else {
+            hist_duty.unwrap_or_else(default_typical_features)
+        };
         let current_rate = self.predict_rate(&current_phi);
 
-        let is_charging = snap.is_charging == Some(true);
-        let battery_saver_on = snap.battery_saver.enabled;
+        let is_charging = is_connected && snap.is_charging == Some(true);
+        let battery_saver_on = is_connected && snap.battery_saver.enabled;
 
         // Build non-fickle stabilized feature profile
         let ema_phi = session_state
@@ -728,7 +734,10 @@ impl FittedBatteryModel {
             .map(|s| s.ema_features)
             .unwrap_or(current_phi);
 
-        let stabilized_phi = if battery_saver_on {
+        let stabilized_phi = if !is_connected {
+            // Offline Usage tab view: reflect the user's real historical profile, never an empty default snapshot
+            hist_duty.unwrap_or_else(default_typical_features)
+        } else if battery_saver_on {
             // Explicit Battery Saver toggle reflects intentional minimal power mode immediately
             current_phi
         } else if let Some(hist) = hist_duty {

@@ -21,8 +21,10 @@ use crate::battery_model::{
     LiveSessionEstimatorState, StoredChargeEvent, StoredDrainInterval, NUM_FEATURES,
 };
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const RETENTION_DAYS_MS: u64 = 180 * 86_400_000;
+const DB_FLUSH_INTERVAL_MS: u64 = 15_000;
+const MAX_STITCH_GAP_MS: u64 = 7 * 86_400_000;
 
 /// In-memory accumulator integrating exact time-weighted duty-cycle fractions
 /// between consecutive battery gauge ticks (`start_battery` -> `end_battery`).
@@ -88,11 +90,24 @@ struct ActiveChargeAccumulator {
 }
 
 #[derive(Debug, Clone)]
+struct PendingDrainRow {
+    start_ts_ms: u64,
+    last_ts_ms: u64,
+    start_battery: u8,
+    is_first_step: bool,
+    total_sec: f64,
+    feature_sec: FeatureVec,
+    substep_drain_pct: f64,
+    tick_was_observed_drop: bool,
+}
+
+#[derive(Debug, Clone)]
 struct ActiveSessionState {
     session_id: i64,
     mac_address: String,
     last_ts_ms: u64,
     last_sample_write_ms: u64,
+    last_db_flush_ms: u64,
     last_sample_sig: String,
     last_battery: Option<u8>,
     last_charging: bool,
@@ -107,6 +122,19 @@ struct ActiveSessionState {
     last_volume: Option<f64>,
     volume_weighted_sum: f64,
     volume_weighted_sec: f64,
+    pending_dt: f64,
+    pending_play: f64,
+    pending_anc: f64,
+    pending_amb: f64,
+    pending_off: f64,
+    pending_dsee: f64,
+    pending_eq: f64,
+    pending_stc: f64,
+    pending_hfp: f64,
+    pending_saver: f64,
+    pending_was_charging: bool,
+    pending_end_battery: Option<u8>,
+    pending_codec: String,
     drain_acc: Option<ActiveDrainAccumulator>,
     charge_acc: Option<ActiveChargeAccumulator>,
 }
@@ -136,8 +164,18 @@ impl TelemetryStore {
             .map_err(|e| e.to_string())?;
 
         init_schema(&conn)?;
-        // Close any orphaned unclosed sessions from an abrupt crash/reboot
-        let _ = conn.execute("UPDATE usage_sessions SET closed = 1 WHERE closed = 0", []);
+        // Close any orphaned unclosed sessions from an abrupt crash/reboot and repair ended_at_ms
+        let _ = conn.execute(
+            "UPDATE usage_sessions
+             SET ended_at_ms = COALESCE(
+                    (SELECT MAX(ts_ms) FROM telemetry_samples s WHERE s.session_id = usage_sessions.id),
+                    ended_at_ms
+                 ),
+                 closed = 1
+             WHERE closed = 0",
+            [],
+        );
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 
         Ok(Self {
             db_path,
@@ -148,6 +186,206 @@ impl TelemetryStore {
             cached_model: None,
             cached_hist_duty: None,
         })
+    }
+
+    pub fn checkpoint_wal(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    fn load_pending_drain(&self, mac: &str) -> Option<PendingDrainRow> {
+        self.conn
+            .query_row(
+                "SELECT start_ts_ms, last_ts_ms, start_battery, is_first_step, total_sec,
+                        f0_sec, f1_sec, f2_sec, f3_sec, f4_sec, f5_sec, f6_sec, f7_sec, f8_sec, f9_sec, f10_sec,
+                        substep_drain_pct, tick_was_observed_drop
+                 FROM pending_drain_state
+                 WHERE mac_address = ?1",
+                params![mac],
+                |row| {
+                    Ok(PendingDrainRow {
+                        start_ts_ms: row.get::<_, i64>(0)?.max(0) as u64,
+                        last_ts_ms: row.get::<_, i64>(1)?.max(0) as u64,
+                        start_battery: row.get::<_, i64>(2)?.clamp(0, 100) as u8,
+                        is_first_step: row.get::<_, i64>(3)? != 0,
+                        total_sec: row.get(4)?,
+                        feature_sec: [
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                            row.get(9)?,
+                            row.get(10)?,
+                            row.get(11)?,
+                            row.get(12)?,
+                            row.get(13)?,
+                            row.get(14)?,
+                            row.get(15)?,
+                        ],
+                        substep_drain_pct: row.get(16)?,
+                        tick_was_observed_drop: row.get::<_, i64>(17)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn save_pending_drain(
+        &self,
+        mac: &str,
+        acc: &ActiveDrainAccumulator,
+        substep_drain_pct: f64,
+        tick_was_observed_drop: bool,
+    ) {
+        let _ = self.conn.execute(
+            "INSERT INTO pending_drain_state (
+                mac_address, start_ts_ms, last_ts_ms, start_battery, is_first_step, total_sec,
+                f0_sec, f1_sec, f2_sec, f3_sec, f4_sec, f5_sec, f6_sec, f7_sec, f8_sec, f9_sec, f10_sec,
+                substep_drain_pct, tick_was_observed_drop
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+             ON CONFLICT(mac_address) DO UPDATE SET
+                start_ts_ms = excluded.start_ts_ms,
+                last_ts_ms = excluded.last_ts_ms,
+                start_battery = excluded.start_battery,
+                is_first_step = excluded.is_first_step,
+                total_sec = excluded.total_sec,
+                f0_sec = excluded.f0_sec,
+                f1_sec = excluded.f1_sec,
+                f2_sec = excluded.f2_sec,
+                f3_sec = excluded.f3_sec,
+                f4_sec = excluded.f4_sec,
+                f5_sec = excluded.f5_sec,
+                f6_sec = excluded.f6_sec,
+                f7_sec = excluded.f7_sec,
+                f8_sec = excluded.f8_sec,
+                f9_sec = excluded.f9_sec,
+                f10_sec = excluded.f10_sec,
+                substep_drain_pct = excluded.substep_drain_pct,
+                tick_was_observed_drop = excluded.tick_was_observed_drop",
+            params![
+                mac,
+                acc.start_ts_ms as i64,
+                acc.last_ts_ms as i64,
+                acc.start_battery as i64,
+                if acc.is_first_step { 1 } else { 0 },
+                acc.total_sec,
+                acc.feature_sec[0],
+                acc.feature_sec[1],
+                acc.feature_sec[2],
+                acc.feature_sec[3],
+                acc.feature_sec[4],
+                acc.feature_sec[5],
+                acc.feature_sec[6],
+                acc.feature_sec[7],
+                acc.feature_sec[8],
+                acc.feature_sec[9],
+                acc.feature_sec[10],
+                substep_drain_pct,
+                if tick_was_observed_drop { 1 } else { 0 },
+            ],
+        );
+    }
+
+    fn clear_pending_drain(&self, mac: &str) {
+        let _ = self.conn.execute(
+            "DELETE FROM pending_drain_state WHERE mac_address = ?1",
+            params![mac],
+        );
+    }
+
+    fn flush_active_session_deltas(&mut self, flush_ms: u64) {
+        let Some(sess) = self.active_session.as_mut() else {
+            return;
+        };
+        let has_deltas = sess.pending_dt > 0.0 || sess.pending_end_battery.is_some();
+        if has_deltas {
+            let avg_vol = if sess.volume_weighted_sec > 0.0 {
+                Some(sess.volume_weighted_sum / sess.volume_weighted_sec)
+            } else {
+                None
+            };
+            let sid = sess.session_id;
+            let end_ms = sess.last_ts_ms;
+            let end_bat = sess.pending_end_battery.or(sess.last_battery);
+            let chg = sess.pending_was_charging || sess.last_charging;
+            let dt = sess.pending_dt;
+            let d_play = sess.pending_play;
+            let d_anc = sess.pending_anc;
+            let d_amb = sess.pending_amb;
+            let d_off = sess.pending_off;
+            let d_dsee = sess.pending_dsee;
+            let d_eq = sess.pending_eq;
+            let d_stc = sess.pending_stc;
+            let d_hfp = sess.pending_hfp;
+            let d_saver = sess.pending_saver;
+            let dom_codec = sess.pending_codec.clone();
+
+            sess.pending_dt = 0.0;
+            sess.pending_play = 0.0;
+            sess.pending_anc = 0.0;
+            sess.pending_amb = 0.0;
+            sess.pending_off = 0.0;
+            sess.pending_dsee = 0.0;
+            sess.pending_eq = 0.0;
+            sess.pending_stc = 0.0;
+            sess.pending_hfp = 0.0;
+            sess.pending_saver = 0.0;
+            sess.pending_was_charging = false;
+            sess.last_db_flush_ms = flush_ms;
+
+            let _ = self.conn.execute(
+                "UPDATE usage_sessions SET
+                    ended_at_ms = ?2,
+                    start_battery = COALESCE(start_battery, ?3),
+                    end_battery = COALESCE(?3, end_battery),
+                    was_charging = CASE WHEN ?4 = 1 THEN 1 ELSE was_charging END,
+                    active_seconds = active_seconds + ?5,
+                    playing_seconds = playing_seconds + ?6,
+                    anc_seconds = anc_seconds + ?7,
+                    ambient_seconds = ambient_seconds + ?8,
+                    off_seconds = off_seconds + ?9,
+                    dsee_seconds = dsee_seconds + ?10,
+                    eq_seconds = eq_seconds + ?11,
+                    stc_seconds = stc_seconds + ?12,
+                    hfp_call_seconds = hfp_call_seconds + ?13,
+                    battery_saver_seconds = battery_saver_seconds + ?14,
+                    avg_volume_pct = COALESCE(?15, avg_volume_pct),
+                    dominant_codec = CASE WHEN ?16 != 'undetermined' THEN ?16 ELSE dominant_codec END
+                 WHERE id = ?1",
+                params![
+                    sid,
+                    end_ms as i64,
+                    end_bat.map(|b| b as i64),
+                    if chg { 1 } else { 0 },
+                    dt,
+                    d_play,
+                    d_anc,
+                    d_amb,
+                    d_off,
+                    d_dsee,
+                    d_eq,
+                    d_stc,
+                    d_hfp,
+                    d_saver,
+                    avg_vol,
+                    dom_codec,
+                ],
+            );
+        }
+
+        if let Some(sess) = self.active_session.as_ref() {
+            if let Some(acc) = sess.drain_acc.as_ref() {
+                let (substep, anchored) = self
+                    .live_estimator
+                    .as_ref()
+                    .map(|l| (l.substep_drain_pct, l.tick_was_observed_drop))
+                    .unwrap_or((0.0, !acc.is_first_step));
+                self.save_pending_drain(&sess.mac_address, acc, substep, anchored);
+            } else {
+                self.clear_pending_drain(&sess.mac_address);
+            }
+        }
     }
 
     /// Record a live `DeviceSnapshot` observation (state transition or 30s heartbeat)
@@ -178,17 +416,6 @@ impl TelemetryStore {
             .as_ref()
             .map(|i| i.firmware_version.clone())
             .filter(|s| !s.is_empty());
-
-        // Ensure device row exists
-        let _ = self.conn.execute(
-            "INSERT INTO devices (mac_address, model_name, firmware_version, first_seen_ms, last_seen_ms)
-             VALUES (?1, ?2, ?3, ?4, ?4)
-             ON CONFLICT(mac_address) DO UPDATE SET
-               model_name = excluded.model_name,
-               firmware_version = COALESCE(excluded.firmware_version, devices.firmware_version),
-               last_seen_ms = excluded.last_seen_ms",
-            params![mac, model_name, fw, now_ms as i64],
-        );
 
         // If switched to a different headphone MAC, close previous session cleanly
         if self
@@ -229,8 +456,66 @@ impl TelemetryStore {
         );
 
         let mut model_dirty = false;
+        let mut started_new_session = false;
 
         if self.active_session.is_none() {
+            started_new_session = true;
+            // Ensure device row exists on session start
+            let _ = self.conn.execute(
+                "INSERT INTO devices (mac_address, model_name, firmware_version, first_seen_ms, last_seen_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(mac_address) DO UPDATE SET
+                   model_name = excluded.model_name,
+                   firmware_version = COALESCE(excluded.firmware_version, devices.firmware_version),
+                   last_seen_ms = excluded.last_seen_ms",
+                params![mac, model_name, fw, now_ms as i64],
+            );
+
+            // Detect offline USB-C charging cycles (WH-1000XM4 powers off Bluetooth while charging):
+            // if battery jumped up by >=10% since the last closed session, record an offline charge event
+            // with duration_sec=0.0 (counted in total_charge_cycles, excluded from live charge velocity).
+            if let Some(cur_bat) = bat {
+                if !is_charging {
+                    if let Ok(Some((prev_end_ms, prev_end_bat))) = self
+                        .conn
+                        .query_row(
+                            "SELECT ended_at_ms, end_battery FROM usage_sessions
+                             WHERE mac_address = ?1 AND end_battery IS NOT NULL
+                             ORDER BY ended_at_ms DESC LIMIT 1",
+                            params![mac],
+                            |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.clamp(0, 100) as u8)),
+                        )
+                        .optional()
+                    {
+                        if cur_bat >= prev_end_bat.saturating_add(10) && now_ms > prev_end_ms {
+                            let already_logged: i64 = self
+                                .conn
+                                .query_row(
+                                    "SELECT COUNT(*) FROM charge_events
+                                     WHERE mac_address = ?1 AND start_ts_ms >= ?2 AND end_ts_ms <= ?3",
+                                    params![mac, prev_end_ms as i64, now_ms as i64],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0);
+                            if already_logged == 0 {
+                                let _ = self.conn.execute(
+                                    "INSERT INTO charge_events (
+                                        mac_address, start_ts_ms, end_ts_ms, start_battery, end_battery, duration_sec
+                                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0.0)",
+                                    params![
+                                        mac,
+                                        prev_end_ms as i64,
+                                        now_ms as i64,
+                                        prev_end_bat as i64,
+                                        cur_bat as i64,
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             // Start a brand-new session
             let insert_res = self.conn.execute(
                 "INSERT INTO usage_sessions (
@@ -245,11 +530,46 @@ impl TelemetryStore {
                     codec_str
                 ],
             );
-            if let Ok(_) = insert_res {
+            if insert_res.is_ok() {
                 let sid = self.conn.last_insert_rowid();
+                let mut restored_substep: Option<(u8, f64, bool)> = None;
                 let drain_acc = if !is_charging {
-                    bat.map(|b| ActiveDrainAccumulator::new(sid, now_ms, b, true, phi))
+                    match bat {
+                        Some(b) => {
+                            if let Some(saved) = self.load_pending_drain(&mac) {
+                                if saved.start_battery == b
+                                    && now_ms.saturating_sub(saved.last_ts_ms) <= MAX_STITCH_GAP_MS
+                                {
+                                    // Seamlessly resume active drain interval & sub-step SoC across
+                                    // app restarts and short disconnects without losing elapsed time
+                                    // or reverting `is_first_step` back to true.
+                                    restored_substep = Some((
+                                        b,
+                                        saved.substep_drain_pct,
+                                        saved.tick_was_observed_drop,
+                                    ));
+                                    Some(ActiveDrainAccumulator {
+                                        session_id: sid,
+                                        start_ts_ms: saved.start_ts_ms,
+                                        last_ts_ms: now_ms,
+                                        start_battery: saved.start_battery,
+                                        is_first_step: saved.is_first_step,
+                                        total_sec: saved.total_sec,
+                                        feature_sec: saved.feature_sec,
+                                        last_features: phi,
+                                    })
+                                } else {
+                                    self.clear_pending_drain(&mac);
+                                    Some(ActiveDrainAccumulator::new(sid, now_ms, b, true, phi))
+                                }
+                            } else {
+                                Some(ActiveDrainAccumulator::new(sid, now_ms, b, true, phi))
+                            }
+                        }
+                        None => None,
+                    }
                 } else {
+                    self.clear_pending_drain(&mac);
                     None
                 };
                 let charge_acc = if is_charging {
@@ -267,6 +587,7 @@ impl TelemetryStore {
                     mac_address: mac.clone(),
                     last_ts_ms: now_ms,
                     last_sample_write_ms: 0,
+                    last_db_flush_ms: now_ms,
                     last_sample_sig: String::new(),
                     last_battery: bat,
                     last_charging: is_charging,
@@ -281,12 +602,31 @@ impl TelemetryStore {
                     last_volume: vol_pct,
                     volume_weighted_sum: 0.0,
                     volume_weighted_sec: 0.0,
+                    pending_dt: 0.0,
+                    pending_play: 0.0,
+                    pending_anc: 0.0,
+                    pending_amb: 0.0,
+                    pending_off: 0.0,
+                    pending_dsee: 0.0,
+                    pending_eq: 0.0,
+                    pending_stc: 0.0,
+                    pending_hfp: 0.0,
+                    pending_saver: 0.0,
+                    pending_was_charging: is_charging,
+                    pending_end_battery: bat,
+                    pending_codec: codec_str.to_string(),
                     drain_acc,
                     charge_acc,
                 });
 
                 let hist_phi = self.cached_hist_duty.map(|(v, _)| v);
-                self.live_estimator = Some(LiveSessionEstimatorState::new(now_ms, hist_phi));
+                let mut live = LiveSessionEstimatorState::new(now_ms, hist_phi);
+                if let Some((b, substep, anchored)) = restored_substep {
+                    live.last_battery_pct = Some(b);
+                    live.substep_drain_pct = substep;
+                    live.tick_was_observed_drop = anchored;
+                }
+                self.live_estimator = Some(live);
             }
         }
 
@@ -294,24 +634,7 @@ impl TelemetryStore {
         let mut completed_drain: Option<(ActiveDrainAccumulator, u8, u64)> = None;
         let mut completed_charge: Option<(ActiveChargeAccumulator, u64)> = None;
         let mut should_write_sample = force_sample;
-        let mut session_update_params: Option<(
-            i64,
-            u64,
-            Option<u8>,
-            bool,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            Option<f64>,
-            String,
-        )> = None;
+        let mut should_flush_db = started_new_session || force_sample;
 
         if let Some(sess) = self.active_session.as_mut() {
             let dt_sec = if now_ms > sess.last_ts_ms {
@@ -321,50 +644,45 @@ impl TelemetryStore {
             };
 
             if dt_sec > 0.0 {
-                let d_play = if sess.last_playing { dt_sec } else { 0.0 };
-                let d_anc = if sess.last_nc_mode == "anc_full" || sess.last_nc_mode == "anc_wind" {
-                    dt_sec
-                } else {
-                    0.0
-                };
-                let d_amb = if sess.last_nc_mode == "ambient" {
-                    dt_sec
-                } else {
-                    0.0
-                };
-                let d_off = if sess.last_nc_mode == "off" { dt_sec } else { 0.0 };
-                let d_dsee = if sess.last_dsee { dt_sec } else { 0.0 };
-                let d_eq = if sess.last_eq { dt_sec } else { 0.0 };
-                let d_stc = if sess.last_stc { dt_sec } else { 0.0 };
-                let d_hfp = if sess.last_hfp { dt_sec } else { 0.0 };
-                let d_saver = if sess.last_saver { dt_sec } else { 0.0 };
+                sess.pending_dt += dt_sec;
+                if sess.last_playing {
+                    sess.pending_play += dt_sec;
+                }
+                if sess.last_nc_mode == "anc_full" || sess.last_nc_mode == "anc_wind" {
+                    sess.pending_anc += dt_sec;
+                } else if sess.last_nc_mode == "ambient" {
+                    sess.pending_amb += dt_sec;
+                } else if sess.last_nc_mode == "off" {
+                    sess.pending_off += dt_sec;
+                }
+                if sess.last_dsee {
+                    sess.pending_dsee += dt_sec;
+                }
+                if sess.last_eq {
+                    sess.pending_eq += dt_sec;
+                }
+                if sess.last_stc {
+                    sess.pending_stc += dt_sec;
+                }
+                if sess.last_hfp {
+                    sess.pending_hfp += dt_sec;
+                }
+                if sess.last_saver {
+                    sess.pending_saver += dt_sec;
+                }
                 if let Some(v) = sess.last_volume {
                     sess.volume_weighted_sum += v * dt_sec;
                     sess.volume_weighted_sec += dt_sec;
                 }
-                let avg_vol = if sess.volume_weighted_sec > 0.0 {
-                    Some(sess.volume_weighted_sum / sess.volume_weighted_sec)
-                } else {
-                    None
-                };
-                session_update_params = Some((
-                    sess.session_id,
-                    now_ms,
-                    bat,
-                    is_charging,
-                    dt_sec,
-                    d_play,
-                    d_anc,
-                    d_amb,
-                    d_off,
-                    d_dsee,
-                    d_eq,
-                    d_stc,
-                    d_hfp,
-                    d_saver,
-                    avg_vol,
-                    codec_str.to_string(),
-                ));
+            }
+            if is_charging {
+                sess.pending_was_charging = true;
+            }
+            if bat.is_some() {
+                sess.pending_end_battery = bat;
+            }
+            if codec_str != "undetermined" {
+                sess.pending_codec = codec_str.to_string();
             }
 
             // Track discharge interval transitions
@@ -436,8 +754,11 @@ impl TelemetryStore {
             if sig != sess.last_sample_sig || now_ms.saturating_sub(sess.last_sample_write_ms) >= 60_000
             {
                 should_write_sample = true;
+                should_flush_db = true;
                 sess.last_sample_sig = sig;
                 sess.last_sample_write_ms = now_ms;
+            } else if now_ms.saturating_sub(sess.last_db_flush_ms) >= DB_FLUSH_INTERVAL_MS {
+                should_flush_db = true;
             }
 
             sess.last_ts_ms = now_ms;
@@ -454,104 +775,13 @@ impl TelemetryStore {
             sess.last_volume = vol_pct;
         }
 
-        // Persist session accumulation
-        if let Some((
-            sid,
-            end_ms,
-            end_bat,
-            chg,
-            dt,
-            d_play,
-            d_anc,
-            d_amb,
-            d_off,
-            d_dsee,
-            d_eq,
-            d_stc,
-            d_hfp,
-            d_saver,
-            avg_vol,
-            dom_codec,
-        )) = session_update_params
-        {
-            let _ = self.conn.execute(
-                "UPDATE usage_sessions SET
-                    ended_at_ms = ?2,
-                    start_battery = COALESCE(start_battery, ?3),
-                    end_battery = COALESCE(?3, end_battery),
-                    was_charging = CASE WHEN ?4 = 1 THEN 1 ELSE was_charging END,
-                    active_seconds = active_seconds + ?5,
-                    playing_seconds = playing_seconds + ?6,
-                    anc_seconds = anc_seconds + ?7,
-                    ambient_seconds = ambient_seconds + ?8,
-                    off_seconds = off_seconds + ?9,
-                    dsee_seconds = dsee_seconds + ?10,
-                    eq_seconds = eq_seconds + ?11,
-                    stc_seconds = stc_seconds + ?12,
-                    hfp_call_seconds = hfp_call_seconds + ?13,
-                    battery_saver_seconds = battery_saver_seconds + ?14,
-                    avg_volume_pct = COALESCE(?15, avg_volume_pct),
-                    dominant_codec = CASE WHEN ?16 != 'undetermined' THEN ?16 ELSE dominant_codec END
-                 WHERE id = ?1",
-                params![
-                    sid,
-                    end_ms as i64,
-                    end_bat.map(|b| b as i64),
-                    if chg { 1 } else { 0 },
-                    dt,
-                    d_play,
-                    d_anc,
-                    d_amb,
-                    d_off,
-                    d_dsee,
-                    d_eq,
-                    d_stc,
-                    d_hfp,
-                    d_saver,
-                    avg_vol,
-                    dom_codec,
-                ],
-            );
-        }
-
-        // Persist compact telemetry sample
-        if should_write_sample {
-            if let Some(sid) = self.active_session.as_ref().map(|s| s.session_id) {
-                let _ = self.conn.execute(
-                    "INSERT INTO telemetry_samples (
-                        session_id, mac_address, ts_ms, battery_pct, is_charging,
-                        nc_mode, ambient_level, codec, dsee_on, stc_on, eq_on,
-                        touch_on, vg_on, multipoint_on, battery_saver_on,
-                        is_playing, is_hfp_call, volume_pct
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-                    params![
-                        sid,
-                        mac,
-                        now_ms as i64,
-                        bat.map(|b| b as i64),
-                        if is_charging { 1 } else { 0 },
-                        nc_str,
-                        ambient_level,
-                        codec_str,
-                        if dsee { 1 } else { 0 },
-                        if stc { 1 } else { 0 },
-                        if eq { 1 } else { 0 },
-                        if touch { 1 } else { 0 },
-                        if vg { 1 } else { 0 },
-                        if mp { 1 } else { 0 },
-                        if saver { 1 } else { 0 },
-                        if is_playing { 1 } else { 0 },
-                        if is_hfp { 1 } else { 0 },
-                        vol_pct,
-                    ],
-                );
-            }
-        }
-
         // Persist finalized discharge interval
         if let Some((acc, end_bat, end_ms)) = completed_drain {
+            should_flush_db = true;
             let delta = (acc.start_battery.saturating_sub(end_bat)) as f64;
-            let dur = acc.total_sec.max(((end_ms.saturating_sub(acc.start_ts_ms)) as f64) / 1000.0);
+            // Use exact active accumulated seconds (`acc.total_sec`) so cross-session stitched
+            // intervals NEVER include turned-off / idle gap hours between sessions!
+            let dur = acc.total_sec;
             if delta > 0.0 && dur >= 30.0 {
                 let rate = delta / (dur / 3600.0);
                 let f = acc.normalized_features();
@@ -591,6 +821,7 @@ impl TelemetryStore {
 
         // Persist finalized charge event
         if let Some((ca, end_ms)) = completed_charge {
+            should_flush_db = true;
             let delta = ca.last_battery.saturating_sub(ca.start_battery) as f64;
             let dur = (end_ms.saturating_sub(ca.start_ts_ms) as f64) / 1000.0;
             if delta >= 5.0 && dur >= 120.0 {
@@ -615,13 +846,60 @@ impl TelemetryStore {
             self.refresh_model_cache(&mac, now_ms);
         }
 
-        // Update quantization-aware live estimator and produce rock-steady forecast
+        // Update quantization-aware live estimator BEFORE flushing pending_drain_state so
+        // saved `substep_drain_pct` is always up-to-date.
         let model = self.cached_model.clone().unwrap_or_else(|| {
             fit_bayesian_model(&[], &[], now_ms)
         });
         if let Some(live) = self.live_estimator.as_mut() {
             live.observe(snap, &model, now_ms);
         }
+
+        // Persist compact telemetry sample
+        if should_write_sample {
+            if let Some(sid) = self.active_session.as_ref().map(|s| s.session_id) {
+                let _ = self.conn.execute(
+                    "INSERT INTO telemetry_samples (
+                        session_id, mac_address, ts_ms, battery_pct, is_charging,
+                        nc_mode, ambient_level, codec, dsee_on, stc_on, eq_on,
+                        touch_on, vg_on, multipoint_on, battery_saver_on,
+                        is_playing, is_hfp_call, volume_pct
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                    params![
+                        sid,
+                        mac,
+                        now_ms as i64,
+                        bat.map(|b| b as i64),
+                        if is_charging { 1 } else { 0 },
+                        nc_str,
+                        ambient_level,
+                        codec_str,
+                        if dsee { 1 } else { 0 },
+                        if stc { 1 } else { 0 },
+                        if eq { 1 } else { 0 },
+                        if touch { 1 } else { 0 },
+                        if vg { 1 } else { 0 },
+                        if mp { 1 } else { 0 },
+                        if saver { 1 } else { 0 },
+                        if is_playing { 1 } else { 0 },
+                        if is_hfp { 1 } else { 0 },
+                        vol_pct,
+                    ],
+                );
+            }
+        }
+
+        // Flush buffered session deltas + device last_seen_ms + pending drain progress on
+        // state transitions or every 15s (eliminating high-frequency BLE RSSI WAL bloat).
+        if should_flush_db {
+            let _ = self.conn.execute(
+                "UPDATE devices SET last_seen_ms = ?2, firmware_version = COALESCE(?3, firmware_version)
+                 WHERE mac_address = ?1",
+                params![mac, now_ms as i64, fw],
+            );
+            self.flush_active_session_deltas(now_ms);
+        }
+
         let (hist_duty, hist_hours) = match self.cached_hist_duty {
             Some((v, h)) if h >= 0.25 => (Some(v), h),
             _ => (None, 0.0),
@@ -630,10 +908,12 @@ impl TelemetryStore {
     }
 
     pub fn end_active_session(&mut self, now_ms: u64) {
+        self.flush_active_session_deltas(now_ms);
         if let Some(sess) = self.active_session.take() {
+            let close_ts = sess.last_ts_ms;
             if let Some(ca) = sess.charge_acc {
                 let delta = ca.last_battery.saturating_sub(ca.start_battery) as f64;
-                let dur = (now_ms.saturating_sub(ca.start_ts_ms) as f64) / 1000.0;
+                let dur = (close_ts.saturating_sub(ca.start_ts_ms) as f64) / 1000.0;
                 if delta >= 5.0 && dur >= 120.0 {
                     let _ = self.conn.execute(
                         "INSERT INTO charge_events (
@@ -642,7 +922,7 @@ impl TelemetryStore {
                         params![
                             sess.mac_address,
                             ca.start_ts_ms as i64,
-                            now_ms as i64,
+                            close_ts as i64,
                             ca.start_battery as i64,
                             ca.last_battery as i64,
                             dur,
@@ -650,10 +930,13 @@ impl TelemetryStore {
                     );
                 }
             }
+            // Stamp ended_at_ms with the last active observation (sess.last_ts_ms), NOT now_ms,
+            // so PC sleep or delayed disconnect detection never inflates session span.
             let _ = self.conn.execute(
                 "UPDATE usage_sessions SET ended_at_ms = ?2, closed = 1 WHERE id = ?1",
-                params![sess.session_id, now_ms as i64],
+                params![sess.session_id, close_ts as i64],
             );
+            self.checkpoint_wal();
         }
         self.live_estimator = None;
     }
@@ -689,6 +972,8 @@ impl TelemetryStore {
         snap: &DeviceSnapshot,
         now_ms: u64,
     ) -> Result<UsageStatsReport, String> {
+        // Ensure any buffered in-memory session deltas are flushed before querying SQLite
+        self.flush_active_session_deltas(now_ms);
         // Pick active device MAC, or fall back to most recently seen device in SQLite
         let mut device_mac = snap
             .identity
@@ -838,13 +1123,17 @@ impl TelemetryStore {
             self.conn
                 .execute("DELETE FROM usage_sessions WHERE mac_address = ?1", params![mac_up])
                 .map_err(|e| e.to_string())?;
+            self.conn
+                .execute("DELETE FROM pending_drain_state WHERE mac_address = ?1", params![mac_up])
+                .map_err(|e| e.to_string())?;
         } else {
             self.conn
                 .execute_batch(
                     "DELETE FROM drain_intervals;
                      DELETE FROM telemetry_samples;
                      DELETE FROM charge_events;
-                     DELETE FROM usage_sessions;",
+                     DELETE FROM usage_sessions;
+                     DELETE FROM pending_drain_state;",
                 )
                 .map_err(|e| e.to_string())?;
         }
@@ -1140,7 +1429,11 @@ impl TelemetryStore {
                 let avg_vol: Option<f64> = row.get(12)?;
                 let closed = row.get::<_, i64>(13)? != 0;
 
-                let dur = active_sec.max((ended.saturating_sub(started) as f64) / 1000.0);
+                let dur = if active_sec > 0.0 {
+                    active_sec
+                } else {
+                    (ended.saturating_sub(started) as f64) / 1000.0
+                };
                 let drain_rate = match (start_bat, end_bat, was_charging) {
                     (Some(sb), Some(eb), false) if sb > eb && dur >= 300.0 => {
                         Some(round2(((sb - eb) as f64) / (dur / 3600.0)))
@@ -1436,7 +1729,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     let ver: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap_or(0);
-    if ver < SCHEMA_VERSION {
+    if ver < 1 {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS devices (
                 mac_address TEXT PRIMARY KEY,
@@ -1533,7 +1826,88 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             CREATE INDEX IF NOT EXISTS idx_charge_mac_end
                 ON charge_events(mac_address, end_ts_ms);",
         )
-        .map_err(|e| format!("sqlite schema init failed: {e}"))?;
+        .map_err(|e| format!("sqlite schema v1 init failed: {e}"))?;
+    }
+
+    if ver < 2 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_drain_state (
+                mac_address TEXT PRIMARY KEY,
+                start_ts_ms INTEGER NOT NULL,
+                last_ts_ms INTEGER NOT NULL,
+                start_battery INTEGER NOT NULL,
+                is_first_step INTEGER NOT NULL DEFAULT 1,
+                total_sec REAL NOT NULL DEFAULT 0,
+                f0_sec REAL NOT NULL DEFAULT 0,
+                f1_sec REAL NOT NULL DEFAULT 0,
+                f2_sec REAL NOT NULL DEFAULT 0,
+                f3_sec REAL NOT NULL DEFAULT 0,
+                f4_sec REAL NOT NULL DEFAULT 0,
+                f5_sec REAL NOT NULL DEFAULT 0,
+                f6_sec REAL NOT NULL DEFAULT 0,
+                f7_sec REAL NOT NULL DEFAULT 0,
+                f8_sec REAL NOT NULL DEFAULT 0,
+                f9_sec REAL NOT NULL DEFAULT 0,
+                f10_sec REAL NOT NULL DEFAULT 0,
+                substep_drain_pct REAL NOT NULL DEFAULT 0,
+                tick_was_observed_drop INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .map_err(|e| format!("sqlite schema v2 init failed: {e}"))?;
+
+        // Repair any v1 sessions whose ended_at_ms overshot their last real telemetry sample
+        let _ = conn.execute(
+            "UPDATE usage_sessions
+             SET ended_at_ms = (
+                 SELECT MAX(ts_ms) FROM telemetry_samples s WHERE s.session_id = usage_sessions.id
+             )
+             WHERE EXISTS (
+                 SELECT 1 FROM telemetry_samples s WHERE s.session_id = usage_sessions.id
+             )
+             AND ended_at_ms > (
+                 SELECT MAX(ts_ms) FROM telemetry_samples s WHERE s.session_id = usage_sessions.id
+             ) + 60000",
+            [],
+        );
+
+        // Backfill historical offline USB-C charging jumps across consecutive sessions
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT mac_address, started_at_ms, ended_at_ms, start_battery, end_battery
+             FROM usage_sessions
+             WHERE start_battery IS NOT NULL AND end_battery IS NOT NULL
+             ORDER BY mac_address ASC, started_at_ms ASC",
+        ) {
+            let rows: Vec<(String, i64, i64, i64, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .ok()
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default();
+            for pair in rows.windows(2) {
+                let (ref mac_a, _, end_a, _, end_bat_a) = pair[0];
+                let (ref mac_b, start_b, _, start_bat_b, _) = pair[1];
+                if mac_a == mac_b && start_b > end_a && start_bat_b >= end_bat_a + 10 {
+                    let exists: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM charge_events
+                             WHERE mac_address = ?1 AND start_ts_ms >= ?2 AND end_ts_ms <= ?3",
+                            params![mac_a, end_a, start_b],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if exists == 0 {
+                        let _ = conn.execute(
+                            "INSERT INTO charge_events (
+                                mac_address, start_ts_ms, end_ts_ms, start_battery, end_battery, duration_sec
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, 0.0)",
+                            params![mac_a, end_a, start_b, end_bat_a, start_bat_b],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if ver < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| e.to_string())?;
     }
@@ -1691,6 +2065,95 @@ mod tests {
 
         store.end_active_session(t);
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cross_session_drain_stitching_and_offline_charge_cycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "canopy-telemetry-stitch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut t = 1_760_000_000_000u64;
+        // Session 1: connect at 20%, listen 10 min, disconnect & charge offline to 100%
+        {
+            let mut store = TelemetryStore::open(&dir).expect("open db");
+            let s20 = test_snapshot(20, NcAsmMode::AncFull, true);
+            store.record_snapshot(&s20, t, true);
+            for _ in 0..10 {
+                t += 60_000;
+                store.record_snapshot(&s20, t, false);
+            }
+            // Simulate delayed disconnect 5 hours later: ended_at_ms MUST stay at last active ts!
+            store.end_active_session(t + 5 * 3_600_000);
+        }
+
+        // Session 2 (6h later): reconnect at 100% (offline +80% charge!), listen until 90% (first step)
+        t += 6 * 3_600_000;
+        {
+            let mut store = TelemetryStore::open(&dir).expect("reopen db");
+            let s100 = test_snapshot(100, NcAsmMode::AncFull, true);
+            store.record_snapshot(&s100, t, true);
+            for _ in 0..45 {
+                t += 60_000;
+                store.record_snapshot(&s100, t, false);
+            }
+            t += 60_000;
+            let s90 = test_snapshot(90, NcAsmMode::AncFull, true);
+            store.record_snapshot(&s90, t, false);
+
+            // Listen 75 min at 90%, then close app (headphones turned off for lunch!)
+            for _ in 0..75 {
+                t += 60_000;
+                store.record_snapshot(&s90, t, false);
+            }
+            store.end_active_session(t);
+        }
+
+        // Session 3 (3h later): reconnect at 90%, listen another 75 min -> drop 90%->80%!
+        // Total active drain across sessions 2+3 at 90% = 150 min (2.5h) -> 4.0%/hr (EXCLUDING the 3h break!)
+        t += 3 * 3_600_000;
+        {
+            let mut store = TelemetryStore::open(&dir).expect("reopen db 2");
+            let s90 = test_snapshot(90, NcAsmMode::AncFull, true);
+            let fc_resumed = store.record_snapshot(&s90, t, true).expect("resumed fc");
+            // Sub-step SoC must resume below 90% (not snap back to 90.0%!)
+            assert!(
+                fc_resumed.effective_soc_pct.unwrap() < 88.0,
+                "expected resumed substep SoC < 88%, got {:?}",
+                fc_resumed.effective_soc_pct
+            );
+
+            for _ in 0..75 {
+                t += 60_000;
+                store.record_snapshot(&s90, t, false);
+            }
+            t += 60_000;
+            let s80 = test_snapshot(80, NcAsmMode::AncFull, true);
+            let fc = store.record_snapshot(&s80, t, false).expect("post-drop fc");
+
+            // The stitched 90->80 step MUST count as uncensored (training_intervals == 1) and bump confidence > 32%!
+            assert_eq!(fc.training_intervals, 1);
+            assert!(fc.confidence_pct > 45, "expected confidence > 45%, got {}", fc.confidence_pct);
+
+            let report = store
+                .build_usage_report(UsageTimeRange::All, 0, &s80, t)
+                .expect("report");
+            // Offline 20%->100% charge must be counted as 0.80 charge cycles
+            assert!((report.summary.total_charge_cycles - 0.80).abs() < 0.02);
+            // Most recent drain interval (90->80) duration must be ~151 min (~2.52h), NOT 5.5h!
+            let iv = &report.drain_intervals[0];
+            assert!(!iv.is_first_step);
+            assert!((iv.duration_sec - 9060.0).abs() < 120.0, "got dur {}", iv.duration_sec);
+            assert!((iv.observed_rate_pct_per_hr - 3.97).abs() < 0.2, "got rate {}", iv.observed_rate_pct_per_hr);
+
+            // Session 1 duration must be ~600s (10 min), NOT 5h+!
+            let sess1 = report.recent_sessions.last().expect("sess1");
+            assert!(sess1.duration_sec < 700.0, "expected ~600s, got {}", sess1.duration_sec);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

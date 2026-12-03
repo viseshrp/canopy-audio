@@ -1511,6 +1511,20 @@ impl MdrSession {
         Ok(())
     }
 
+    /// Actively poll live battery percentage & charging flag (`10 00` -> `11 00`).
+    /// Guarantees 10% gauge drops are captured even if an unsolicited `13 00` notification
+    /// was missed, and serves as an active RFCOMM keep-alive / dead-link probe.
+    pub async fn refresh_battery(&self) -> Result<(), SessionError> {
+        self.request(
+            DATA_TYPE_MDR_T1,
+            &table1::tx_get_battery(),
+            0x11,
+            Some(0x00),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Lightweight refresh of live track title, artist, album, and play/pause state.
     /// Does not toggle `suppress_broadcast` so concurrent user actions always emit immediately;
     /// `apply_rx_frame` deduplicates unchanged playback fields so idle polls emit zero events.

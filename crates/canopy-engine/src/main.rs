@@ -269,6 +269,13 @@ impl EngineState {
             let now_ms = now_epoch_ms();
             let fc = self.telemetry.lock().await.record_snapshot(&next, now_ms, false);
             next.battery_forecast = fc;
+        } else if matches!(
+            next.connection_state,
+            ConnectionState::Disconnected | ConnectionState::Error
+        ) {
+            // Ensure passive RFCOMM disconnects (e.g. Auto Power Off / out of range) close
+            // the active telemetry session cleanly and persist pending drain progress.
+            self.telemetry.lock().await.end_active_session(now_epoch_ms());
         }
         {
             let mut guard = self.latest_snapshot.write().await;
@@ -1336,13 +1343,26 @@ impl EngineState {
             }
         });
 
-        // 3. Continuous 30s Telemetry Heartbeat & Sub-Step Battery Forecast Integrator
+        // 3. Continuous 30s Telemetry Heartbeat, 2-min Active Battery Poll & Sub-Step Integrator
         let st_tel = Arc::clone(self);
         tokio::spawn(async move {
             let mut hb_ticks: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 hb_ticks = hb_ticks.wrapping_add(1);
+
+                // Every 2 minutes actively poll battery (`10 00` -> `11 00`) so 10% gauge ticks
+                // are never missed and silent Auto Power Off disconnects are caught quickly.
+                if hb_ticks % 4 == 0 {
+                    if let Some(sess) = st_tel.session.read().await.clone() {
+                        if sess.snapshot().await.connection_state == ConnectionState::Ready {
+                            if let Err(e) = sess.refresh_battery().await {
+                                warn!("periodic battery poll failed: {e}");
+                            }
+                        }
+                    }
+                }
+
                 let snap = st_tel.snapshot().await;
                 if snap.connection_state == ConnectionState::Ready {
                     let now_ms = now_epoch_ms();
@@ -1362,6 +1382,9 @@ impl EngineState {
                         if let Ok(val) = serde_json::to_value(&next) {
                             st_tel.emit_event("state-changed", val);
                         }
+                    }
+                    if hb_ticks % 20 == 0 {
+                        st_tel.telemetry.lock().await.checkpoint_wal();
                     }
                     if hb_ticks % 2880 == 0 {
                         st_tel.telemetry.lock().await.prune_old_records(now_ms);

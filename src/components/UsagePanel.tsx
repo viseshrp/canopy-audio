@@ -524,7 +524,7 @@ export function UsagePanel({ snapshot, onNotice }: UsagePanelProps) {
                   ? `Trained on ${fc.trainingIntervals} uncensored discharge steps (${fc.totalObservedDrainPct.toFixed(0)}% total drain) with 45-day recency weighting and 8-min EMA damping.`
                   : fc && fc.trainingIntervals > 0
                     ? `Blending Sony hardware priors with ${fc.trainingIntervals} real discharge step${fc.trainingIntervals === 1 ? '' : 's'}. Collect ${Math.max(1, 5 - fc.trainingIntervals)} more full steps for full Bayesian personalization.`
-                    : `Using calibrated additive power priors + 8-min EMA damping. Keep headphones connected across battery ticks so the database learns your exact battery health & drain rates.`}
+                    : `Starts at 32% using Sony WH-1000XM4 hardware priors (10% gauge ticks occur every ~2.5–3h). Confidence jumps to ~57% after your first full uncensored 10% step (e.g. 90% → 80%), and progress persists automatically across sessions and restarts.`}
               </p>
             </div>
           </div>
