@@ -7,7 +7,18 @@ const readline = require('node:readline');
 const APP_NAME = 'Canopy Audio';
 const APP_ID = 'io.canopyaudio.desktop';
 const AUTOSTART_ARG = '--autostart';
-const startedViaAutostart = process.argv.includes(AUTOSTART_ARG);
+function isStartedViaAutostart() {
+  if (process.argv.includes(AUTOSTART_ARG)) return true;
+  if (process.platform === 'darwin') {
+    try {
+      const info = app.getLoginItemSettings();
+      return Boolean(info.wasOpenedAsHidden || info.wasOpenedAtLogin);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 if (process.platform === 'win32') {
   app.setAppUserModelId(APP_ID);
 }
@@ -352,19 +363,88 @@ function updateTrayState(snap) {
   }, 150);
 }
 
+function setupMacApplicationMenu() {
+  if (process.platform !== 'darwin') return;
+  const template = [
+    {
+      label: APP_NAME,
+      submenu: [
+        { role: 'about', label: `About ${APP_NAME}` },
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide', label: `Hide ${APP_NAME}` },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        {
+          label: `Quit ${APP_NAME}`,
+          accelerator: 'Command+Q',
+          click: () => {
+            isQuitting = true;
+            app.quit();
+          },
+        },
+      ],
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        ...(!app.isPackaged
+          ? [{ role: 'reload' }, { role: 'forceReload' }, { role: 'toggleDevTools' }, { type: 'separator' }]
+          : []),
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+      ],
+    },
+    {
+      label: 'Window',
+      submenu: [
+        { role: 'minimize' },
+        { role: 'zoom' },
+        { type: 'separator' },
+        { role: 'close' },
+        { type: 'separator' },
+        { role: 'front' },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function setupTray() {
   const iconPath = resolveIconPath('tray.png') || resolveIconPath('32x32.png');
-  const icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+  let icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+  if (process.platform === 'darwin' && !icon.isEmpty()) {
+    icon = icon.resize({ width: 18, height: 18, quality: 'best' });
+  }
   tray = new Tray(icon);
   tray.setToolTip(APP_NAME);
   tray.setContextMenu(buildTrayMenu(latestSnapshot));
-  tray.on('click', () => {
-    if (mainWindow && mainWindow.isVisible() && mainWindow.isFocused()) {
-      mainWindow.hide();
-    } else {
-      showMainWindow();
-    }
-  });
+  if (process.platform === 'win32') {
+    tray.on('click', () => {
+      if (mainWindow && mainWindow.isVisible() && mainWindow.isFocused()) {
+        mainWindow.hide();
+      } else {
+        showMainWindow();
+      }
+    });
+  }
 }
 
 function registerGlobalHotkeys(prefs) {
@@ -416,9 +496,13 @@ function showMainWindow() {
 }
 
 function applyTitleBarTheme(themePref) {
+  const normalized = themePref === 'dark' || themePref === 'light' ? themePref : 'system';
+  if (nativeTheme.themeSource !== normalized) {
+    nativeTheme.themeSource = normalized;
+  }
   if (!mainWindow || mainWindow.isDestroyed() || process.platform !== 'win32') return;
   const isDark =
-    themePref === 'dark' || (themePref !== 'light' && nativeTheme.shouldUseDarkColors);
+    normalized === 'dark' || (normalized !== 'light' && nativeTheme.shouldUseDarkColors);
   try {
     mainWindow.setTitleBarOverlay({
       color: '#00000000',
@@ -826,7 +910,8 @@ function createMainWindow() {
   const iconPath =
     resolveIconPath(process.platform === 'win32' ? 'icon.ico' : 'icon.png') ||
     resolveIconPath('128x128.png');
-  const isDark = nativeTheme.shouldUseDarkColors;
+  const isDark =
+    latestThemePref === 'dark' || (latestThemePref !== 'light' && nativeTheme.shouldUseDarkColors);
 
   mainWindow = new BrowserWindow({
     title: APP_NAME,
@@ -837,6 +922,11 @@ function createMainWindow() {
     show: false,
     autoHideMenuBar: true,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
+    ...(process.platform === 'darwin'
+      ? {
+          trafficLightPosition: { x: 14, y: 11 },
+        }
+      : {}),
     ...(process.platform === 'win32'
       ? {
           titleBarOverlay: {
@@ -857,8 +947,8 @@ function createMainWindow() {
   });
 
   mainWindow.once('ready-to-show', () => {
-    // On OS autostart, start quietly in the system tray if background-on-close is enabled
-    if (!startedViaAutostart || !minimizeToTrayOnClose) {
+    // On OS autostart, start quietly in the system tray / menu bar if background-on-close is enabled
+    if (!isStartedViaAutostart() || !minimizeToTrayOnClose) {
       mainWindow.show();
       mainWindow.focus();
       updateThumbarButtons(latestSnapshot, true);
@@ -873,11 +963,20 @@ function createMainWindow() {
     setTimeout(() => updateThumbarButtons(latestSnapshot, true), 60);
   });
 
-  // Closing either hides to system tray or quits completely depending on user preference
+  // Closing either hides to system tray / menu bar or quits completely depending on user preference
   mainWindow.on('close', (event) => {
     if (!isQuitting && minimizeToTrayOnClose) {
       event.preventDefault();
-      mainWindow.hide();
+      if (process.platform === 'darwin' && mainWindow.isFullScreen()) {
+        mainWindow.once('leave-full-screen', () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.hide();
+          }
+        });
+        mainWindow.setFullScreen(false);
+      } else {
+        mainWindow.hide();
+      }
     } else {
       isQuitting = true;
     }
@@ -912,6 +1011,8 @@ ipcMain.handle('canopy:rpc', async (_event, method, params) => {
 
 app.whenReady().then(async () => {
   loadBootDesktopPrefsSync();
+  applyTitleBarTheme(latestThemePref);
+  setupMacApplicationMenu();
   startEngine();
   setupTray();
   createMainWindow();

@@ -39,8 +39,13 @@ export function AudioGuardAndAutoPanel({
   onSavePreferences,
   onRefreshAudioGuard,
 }: AudioGuardAndAutoProps) {
+  const isMac =
+    typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
+  const defaultProcExamples = isMac
+    ? 'zoom.us, Microsoft Teams, Discord'
+    : 'Zoom.exe, Teams.exe, Discord.exe';
   const [newRuleName, setNewRuleName] = useState('');
-  const [newProcessNames, setNewProcessNames] = useState('Zoom.exe, Teams.exe, Discord.exe');
+  const [newProcessNames, setNewProcessNames] = useState(defaultProcExamples);
   const [cycleShortcut, setCycleShortcut] = useState(preferences.hotkeys.cycleNcAsm);
   const [stcShortcut, setStcShortcut] = useState(preferences.hotkeys.toggleSpeakToChat);
 
@@ -150,9 +155,9 @@ export function AudioGuardAndAutoPanel({
                   </td>
                 </tr>
               ) : (
-                guard.hfpActiveCaptureProcesses.map((proc) => (
-                  <tr key={proc.pid}>
-                    <td className="mono tabular">{proc.pid}</td>
+                guard.hfpActiveCaptureProcesses.map((proc, idx) => (
+                  <tr key={`${proc.pid}-${proc.processName}-${idx}`}>
+                    <td className="mono tabular">{proc.pid > 0 ? proc.pid : '—'}</td>
                     <td style={{ fontWeight: 600 }}>{proc.processName}</td>
                     <td>
                       <span className="pill danger">Forcing HFP Mono</span>
@@ -248,7 +253,7 @@ export function AudioGuardAndAutoPanel({
               id="new-rule-procs"
               type="text"
               className="studio-input mono"
-              placeholder="Zoom.exe, Teams.exe, Discord.exe"
+              placeholder={defaultProcExamples}
               value={newProcessNames}
               onChange={(e) => setNewProcessNames(e.target.value)}
             />
@@ -279,7 +284,11 @@ export function AudioGuardAndAutoPanel({
               <label htmlFor="hotkeys-enabled-switch" className="setting-label">
                 Enable Global Hotkeys
               </label>
-              <span className="setting-desc">Works even when Canopy Audio is minimized to tray</span>
+              <span className="setting-desc">
+                {isMac
+                  ? 'Works even when Canopy Audio is running in the menu bar'
+                  : 'Works even when Canopy Audio is minimized to tray'}
+              </span>
             </div>
             <input
               id="hotkeys-enabled-switch"

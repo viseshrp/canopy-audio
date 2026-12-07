@@ -1,14 +1,23 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use mdr_core::{AudioProfileGuardState, PairedHeadphoneCandidate, TransportEndpoint};
+use mdr_core::protocol::ble_beacon::decode_ble_beacon;
+use mdr_core::{AudioProfileGuardState, BleProximityInfo, PairedHeadphoneCandidate, TransportEndpoint};
 use tokio::sync::mpsc;
 
 use crate::{format_mac, parse_mac, BridgeError};
 
 type RxCallback = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
 type CloseCallback = extern "C" fn(ctx: *mut c_void);
+type BleCallback = extern "C" fn(
+    ctx: *mut c_void,
+    available: i32,
+    rssi: i32,
+    payload: *const u8,
+    payload_len: usize,
+);
 
 extern "C" {
     fn canopy_bt_run_main_runloop();
@@ -24,7 +33,11 @@ extern "C" {
     ) -> *mut c_void;
     fn canopy_bt_write(handle: *mut c_void, data: *const u8, len: usize) -> i32;
     fn canopy_bt_close(handle: *mut c_void);
+    fn canopy_os_computer_name() -> *mut c_char;
     fn canopy_coreaudio_guard_json(hint_cstr: *const c_char) -> *mut c_char;
+    fn canopy_coreaudio_set_volume(hint_cstr: *const c_char, scalar: f32) -> i32;
+    fn canopy_ble_start_watcher(callback: BleCallback, ctx: *mut c_void) -> *mut c_void;
+    fn canopy_ble_stop_watcher(handle: *mut c_void);
 }
 
 /// Runs `worker` on a dedicated thread while pumping macOS `CFRunLoopGetMain()` on the OS
@@ -201,6 +214,27 @@ pub fn connect_rfcomm(mac_address: &str) -> Result<TransportEndpoint, BridgeErro
     })
 }
 
+pub fn local_computer_name() -> Option<String> {
+    unsafe {
+        let ptr = canopy_os_computer_name();
+        if ptr.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(ptr).to_string_lossy().trim().to_string();
+        canopy_bt_free_string(ptr);
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+pub fn set_system_endpoint_volume(device_name_hint: Option<&str>, scalar: f32) -> bool {
+    let hint = CString::new(device_name_hint.unwrap_or("")).unwrap_or_default();
+    unsafe { canopy_coreaudio_set_volume(hint.as_ptr(), scalar.clamp(0.0, 1.0)) != 0 }
+}
+
 pub fn poll_audio_profile_guard(device_name_hint: Option<&str>) -> AudioProfileGuardState {
     let hint = CString::new(device_name_hint.unwrap_or("")).unwrap_or_default();
     unsafe {
@@ -211,5 +245,106 @@ pub fn poll_audio_profile_guard(device_name_hint: Option<&str>) -> AudioProfileG
         let json = CStr::from_ptr(ptr).to_string_lossy().into_owned();
         canopy_bt_free_string(ptr);
         serde_json::from_str(&json).unwrap_or_default()
+    }
+}
+
+struct BleCallbackContext {
+    expected_hash_hex: Option<String>,
+    on_update: Box<dyn Fn(BleProximityInfo) + Send + Sync>,
+    seen_beacon: Mutex<bool>,
+}
+
+extern "C" fn on_ble_beacon(
+    ctx: *mut c_void,
+    available: i32,
+    rssi: i32,
+    payload: *const u8,
+    payload_len: usize,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let cb_ctx = &*(ctx as *const BleCallbackContext);
+        if payload.is_null() || payload_len == 0 {
+            // State update (radio powered on/off) before any beacon has matched.
+            let already_seen = cb_ctx.seen_beacon.lock().map(|g| *g).unwrap_or(false);
+            if !already_seen {
+                (cb_ctx.on_update)(BleProximityInfo {
+                    available: available != 0,
+                    rssi_dbm: None,
+                    ble_hash_hex: cb_ctx.expected_hash_hex.clone(),
+                    last_seen_epoch_ms: None,
+                });
+            }
+            return;
+        }
+        let bytes = std::slice::from_raw_parts(payload, payload_len);
+        let Some(decoded) = decode_ble_beacon(bytes) else {
+            return;
+        };
+        if let Some(ref want) = cb_ctx.expected_hash_hex {
+            if !want.eq_ignore_ascii_case(&decoded.ble_hash_hex) {
+                return;
+            }
+        }
+        if let Ok(mut g) = cb_ctx.seen_beacon.lock() {
+            *g = true;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let rssi_dbm = if rssi == i32::MIN {
+            None
+        } else {
+            i16::try_from(rssi).ok()
+        };
+        (cb_ctx.on_update)(BleProximityInfo {
+            available: true,
+            rssi_dbm,
+            ble_hash_hex: Some(decoded.ble_hash_hex),
+            last_seen_epoch_ms: Some(now),
+        });
+    }));
+}
+
+pub struct MacBleWatcher {
+    handle: *mut c_void,
+    ctx_ptr: *mut BleCallbackContext,
+}
+
+unsafe impl Send for MacBleWatcher {}
+unsafe impl Sync for MacBleWatcher {}
+
+impl MacBleWatcher {
+    pub fn start(
+        expected_hash_hex: Option<String>,
+        on_update: Box<dyn Fn(BleProximityInfo) + Send + Sync>,
+    ) -> Option<Self> {
+        let ctx_box = Box::new(BleCallbackContext {
+            expected_hash_hex,
+            on_update,
+            seen_beacon: Mutex::new(false),
+        });
+        let ctx_ptr = Box::into_raw(ctx_box);
+        let handle = unsafe { canopy_ble_start_watcher(on_ble_beacon, ctx_ptr as *mut c_void) };
+        if handle.is_null() {
+            unsafe {
+                let _ = Box::from_raw(ctx_ptr);
+            }
+            return None;
+        }
+        Some(Self { handle, ctx_ptr })
+    }
+}
+
+impl Drop for MacBleWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            // Synchronously drains CoreBluetooth serial queue before ctx_ptr is freed.
+            canopy_ble_stop_watcher(self.handle);
+            let _ = Box::from_raw(self.ctx_ptr);
+        }
     }
 }

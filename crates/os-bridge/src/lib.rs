@@ -161,12 +161,30 @@ pub fn send_os_media_control(op: PlaybackOperation, device_name_hint: Option<&st
     }
 }
 
+pub fn local_computer_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(name) = macos::local_computer_name() {
+            return Some(name);
+        }
+    }
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn set_system_endpoint_volume(device_name_hint: Option<&str>, scalar: f32) -> bool {
     #[cfg(target_os = "windows")]
     {
         windows::wasapi_guard::set_system_endpoint_volume(device_name_hint, scalar)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_system_endpoint_volume(device_name_hint, scalar)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (device_name_hint, scalar);
         false
@@ -176,6 +194,8 @@ pub fn set_system_endpoint_volume(device_name_hint: Option<&str>, scalar: f32) -
 pub struct BleWatcherHandle {
     #[cfg(target_os = "windows")]
     _inner: Option<windows::ble_watcher::WinBleWatcher>,
+    #[cfg(target_os = "macos")]
+    _inner: Option<macos::MacBleWatcher>,
 }
 
 pub fn start_ble_proximity_watcher(
@@ -188,7 +208,13 @@ pub fn start_ble_proximity_watcher(
             _inner: windows::ble_watcher::WinBleWatcher::start(expected_hash_hex, on_update),
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        BleWatcherHandle {
+            _inner: macos::MacBleWatcher::start(expected_hash_hex, on_update),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (expected_hash_hex, on_update);
         BleWatcherHandle {}

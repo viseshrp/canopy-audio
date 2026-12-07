@@ -57,11 +57,7 @@ struct RpcEvent {
 }
 
 fn local_computer_name_lower() -> Option<String> {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
+    os_bridge::local_computer_name().map(|s| s.to_lowercase())
 }
 
 fn remote_multipoint_device_is_playing(snap: &DeviceSnapshot) -> bool {
@@ -203,6 +199,7 @@ struct EngineState {
     automation: Mutex<AutomationEngine>,
     battery_saver: RwLock<BatterySaverState>,
     battery_saver_op: Mutex<()>,
+    connect_op: Mutex<()>,
     battery_saver_transitioning: AtomicBool,
     auto_battery_saver_armed: AtomicBool,
 }
@@ -585,7 +582,8 @@ impl EngineState {
     }
 
     async fn connect(self: &Arc<Self>, mac_address: String) -> Result<DeviceSnapshot, String> {
-        self.disconnect().await;
+        let _connect_guard = self.connect_op.lock().await;
+        self.disconnect_inner().await;
 
         let mut connecting = self.latest_snapshot.read().await.clone();
         connecting.connection_state = ConnectionState::Connecting;
@@ -661,6 +659,11 @@ impl EngineState {
                 let mut fail = session.snapshot().await;
                 fail.connection_state = ConnectionState::Error;
                 fail.last_error = Some(msg.clone());
+                {
+                    let mut slot = self.session.write().await;
+                    *slot = None;
+                }
+                session.disconnect().await;
                 self.emit_snapshot(&fail).await;
                 return Err(msg);
             }
@@ -702,6 +705,11 @@ impl EngineState {
     }
 
     async fn disconnect(&self) {
+        let _connect_guard = self.connect_op.lock().await;
+        self.disconnect_inner().await;
+    }
+
+    async fn disconnect_inner(&self) {
         self.telemetry.lock().await.end_active_session(now_epoch_ms());
         if let Ok(mut w) = self.ble_watcher.lock() {
             *w = None;
@@ -1418,6 +1426,9 @@ impl EngineState {
                 .or_else(|| devices.iter().find(|d| d.connected && d.has_mdr_service));
 
             if let Some(dev) = target {
+                if st_auto.session.read().await.is_some() || st_auto.connect_op.try_lock().is_err() {
+                    return;
+                }
                 info!("Auto-connecting to {} ({})", dev.name, dev.mac_address);
                 if let Err(e) = st_auto.connect(dev.mac_address.clone()).await {
                     warn!("Auto-connect skipped: {e}");
@@ -1495,6 +1506,7 @@ async fn async_main() {
         automation: Mutex::new(AutomationEngine::default()),
         battery_saver: RwLock::new(initial_bs),
         battery_saver_op: Mutex::new(()),
+        connect_op: Mutex::new(()),
         battery_saver_transitioning: AtomicBool::new(false),
         auto_battery_saver_armed: AtomicBool::new(true),
     });

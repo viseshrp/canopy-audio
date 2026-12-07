@@ -1,6 +1,10 @@
 import Foundation
 import IOBluetooth
+import CoreBluetooth
 import CoreAudio
+import AudioToolbox
+import AppKit
+import Darwin
 
 private let mdrUuidBytes: [UInt8] = [
     0x96, 0xcc, 0x20, 0x3e, 0x50, 0x68, 0x46, 0xad,
@@ -208,7 +212,7 @@ private final class RfcommBridgeSession: NSObject, IOBluetoothRFCOMMChannelDeleg
         return result == kIOReturnSuccess ? 0 : -1
     }
 
-    func finishClose() {
+    func finishClose(waitForMain: Bool = false) {
         lock.lock()
         if closed {
             lock.unlock()
@@ -235,6 +239,13 @@ private final class RfcommBridgeSession: NSObject, IOBluetoothRFCOMMChannelDeleg
         }
         if Thread.isMainThread {
             cleanup()
+        } else if waitForMain && isMainRunLoopActive() {
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                cleanup()
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + .seconds(2))
         } else {
             DispatchQueue.main.async(execute: cleanup)
         }
@@ -294,7 +305,7 @@ public func canopyBtListPairedJson() -> UnsafeMutablePointer<CChar>? {
         let mac = (dev.addressString ?? "").replacingOccurrences(of: "-", with: ":").uppercased()
         let name = dev.name ?? mac
         let connected = dev.isConnected()
-        let ch = connected ? findMdrChannelId(device: dev) : nil
+        let ch = findMdrChannelId(device: dev, allowSdpQuery: false)
         var dict: [String: Any] = [
             "macAddress": mac,
             "name": name,
@@ -386,72 +397,336 @@ public func canopyBtWrite(
 public func canopyBtClose(_ handle: UnsafeMutableRawPointer?) {
     guard let handle = handle else { return }
     let session = Unmanaged<RfcommBridgeSession>.fromOpaque(handle).takeRetainedValue()
-    session.finishClose()
+    session.finishClose(waitForMain: true)
 }
 
-@_cdecl("canopy_coreaudio_guard_json")
-public func canopyCoreAudioGuardJson(_ hintCStr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
-    let hint = hintCStr.map { String(cString: $0).lowercased() } ?? ""
+@_cdecl("canopy_os_computer_name")
+public func canopyOsComputerName() -> UnsafeMutablePointer<CChar>? {
+    let name = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    return strdup(trimmed)
+}
 
+private func getAudioDeviceName(_ devId: AudioDeviceID) -> String? {
+    var nameRef: Unmanaged<CFString>? = nil
+    var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    var nameAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioObjectPropertyName,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    guard AudioObjectGetPropertyData(devId, &nameAddr, 0, nil, &nameSize, &nameRef) == noErr,
+          let unmanaged = nameRef else {
+        return nil
+    }
+    return unmanaged.takeRetainedValue() as String
+}
+
+private func getAudioDeviceStreamCount(_ devId: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
+    var streamsSize: UInt32 = 0
+    var streamsAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreams,
+        mScope: scope,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    guard AudioObjectGetPropertyDataSize(devId, &streamsAddr, 0, nil, &streamsSize) == noErr else {
+        return 0
+    }
+    return Int(streamsSize) / MemoryLayout<AudioStreamID>.size
+}
+
+private func getAudioDeviceVolumePercent(_ devId: AudioDeviceID) -> Int? {
+    var muteAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyMute,
+        mScope: kAudioObjectPropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    if AudioObjectHasProperty(devId, &muteAddr) {
+        var muted: UInt32 = 0
+        var muteSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(devId, &muteAddr, 0, nil, &muteSize, &muted) == noErr && muted != 0 {
+            return 0
+        }
+    }
+
+    var volAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+        mScope: kAudioObjectPropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    guard AudioObjectHasProperty(devId, &volAddr) else {
+        return nil
+    }
+    var vol: Float32 = 0
+    var volSize = UInt32(MemoryLayout<Float32>.size)
+    guard AudioObjectGetPropertyData(devId, &volAddr, 0, nil, &volSize, &vol) == noErr else {
+        return nil
+    }
+    let clamped = max(0.0, min(1.0, vol))
+    return Int((clamped * 100.0).rounded())
+}
+
+private func setAudioDeviceVolumeScalar(_ devId: AudioDeviceID, scalar: Float32) -> Bool {
+    let clamped = max(0.0, min(1.0, scalar))
+    var volAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+        mScope: kAudioObjectPropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    guard AudioObjectHasProperty(devId, &volAddr) else {
+        return false
+    }
+    var settable: DarwinBoolean = false
+    guard AudioObjectIsPropertySettable(devId, &volAddr, &settable) == noErr, settable.boolValue else {
+        return false
+    }
+
+    var muteAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyMute,
+        mScope: kAudioObjectPropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    if clamped > 0.0 && AudioObjectHasProperty(devId, &muteAddr) {
+        var muteSettable: DarwinBoolean = false
+        if AudioObjectIsPropertySettable(devId, &muteAddr, &muteSettable) == noErr && muteSettable.boolValue {
+            var unmute: UInt32 = 0
+            _ = AudioObjectSetPropertyData(devId, &muteAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &unmute)
+        }
+    }
+
+    var target = clamped
+    let status = AudioObjectSetPropertyData(devId, &volAddr, 0, nil, UInt32(MemoryLayout<Float32>.size), &target)
+    guard status == noErr else {
+        return false
+    }
+
+    if clamped == 0.0 && AudioObjectHasProperty(devId, &muteAddr) {
+        var muteSettable: DarwinBoolean = false
+        if AudioObjectIsPropertySettable(devId, &muteAddr, &muteSettable) == noErr && muteSettable.boolValue {
+            var mute: UInt32 = 1
+            _ = AudioObjectSetPropertyData(devId, &muteAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &mute)
+        }
+    }
+    return true
+}
+
+private func resolveProcessDisplayName(pid: pid_t, bundleId: String) -> String {
+    if pid > 0, let app = NSRunningApplication(processIdentifier: pid),
+       let locName = app.localizedName, !locName.isEmpty {
+        return locName
+    }
+    if pid > 0 {
+        var nameBuf = [CChar](repeating: 0, count: 256)
+        let len = proc_name(pid, &nameBuf, UInt32(nameBuf.count))
+        if len > 0 {
+            let procName = String(cString: nameBuf)
+            if !procName.isEmpty {
+                return procName
+            }
+        }
+    }
+    if !bundleId.isEmpty {
+        return bundleId
+    }
+    return "PID \(pid)"
+}
+
+private func findActiveInputProcesses(matchingInputDevices: Set<AudioDeviceID>) -> [[String: Any]] {
+    guard #available(macOS 14.2, *) else {
+        return []
+    }
+    var prop = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var dataSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &prop, 0, nil, &dataSize) == noErr,
+          dataSize > 0 else {
+        return []
+    }
+    let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+    var procObjects = [AudioObjectID](repeating: 0, count: count)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &prop, 0, nil, &dataSize, &procObjects) == noErr else {
+        return []
+    }
+
+    var exactMatches: [[String: Any]] = []
+    var fallbackMatches: [[String: Any]] = []
+    var seenExact = Set<pid_t>()
+    var seenFallback = Set<pid_t>()
+
+    for procObj in procObjects {
+        var isRunningInput: UInt32 = 0
+        var runSize = UInt32(MemoryLayout<UInt32>.size)
+        var inProp = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(procObj, &inProp, 0, nil, &runSize, &isRunningInput) == noErr,
+              isRunningInput != 0 else {
+            continue
+        }
+
+        var pid: pid_t = 0
+        var pidSize = UInt32(MemoryLayout<pid_t>.size)
+        var pidProp = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(procObj, &pidProp, 0, nil, &pidSize, &pid) == noErr, pid > 0 else {
+            continue
+        }
+
+        var bundleRef: Unmanaged<CFString>? = nil
+        var bSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var bProp = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var bundleId = ""
+        if AudioObjectGetPropertyData(procObj, &bProp, 0, nil, &bSize, &bundleRef) == noErr,
+           let unmanaged = bundleRef {
+            bundleId = unmanaged.takeRetainedValue() as String
+        }
+
+        var procDevices = Set<AudioDeviceID>()
+        var devListSize: UInt32 = 0
+        var devListProp = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectGetPropertyDataSize(procObj, &devListProp, 0, nil, &devListSize) == noErr,
+           devListSize > 0 {
+            let devCount = Int(devListSize) / MemoryLayout<AudioDeviceID>.size
+            var ids = [AudioDeviceID](repeating: 0, count: devCount)
+            if AudioObjectGetPropertyData(procObj, &devListProp, 0, nil, &devListSize, &ids) == noErr {
+                procDevices = Set(ids)
+            }
+        }
+
+        let displayName = resolveProcessDisplayName(pid: pid, bundleId: bundleId)
+        let entry: [String: Any] = ["pid": Int(pid), "processName": displayName]
+
+        if !matchingInputDevices.isEmpty && !procDevices.isDisjoint(with: matchingInputDevices) {
+            if seenExact.insert(pid).inserted {
+                exactMatches.append(entry)
+            }
+        } else if procDevices.isEmpty {
+            if seenFallback.insert(pid).inserted {
+                fallbackMatches.append(entry)
+            }
+        }
+    }
+
+    return exactMatches.isEmpty ? fallbackMatches : exactMatches
+}
+
+private func listCoreAudioDeviceIds() -> [AudioDeviceID] {
     var propAddr = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDevices,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
     var dataSize: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &dataSize) == noErr else {
-        return nil
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &dataSize) == noErr,
+          dataSize > 0 else {
+        return []
     }
     let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
     var deviceIds = [AudioDeviceID](repeating: 0, count: count)
     guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &dataSize, &deviceIds) == noErr else {
-        return nil
+        return []
     }
+    return deviceIds
+}
+
+@_cdecl("canopy_coreaudio_set_volume")
+public func canopyCoreAudioSetVolume(_ hintCStr: UnsafePointer<CChar>?, _ scalar: Float) -> Int32 {
+    let hint = hintCStr.map { String(cString: $0).lowercased() } ?? ""
+    guard !hint.isEmpty else { return 0 }
+
+    for devId in listCoreAudioDeviceIds() {
+        guard let name = getAudioDeviceName(devId),
+              name.lowercased().contains(hint),
+              getAudioDeviceStreamCount(devId, scope: kAudioObjectPropertyScopeOutput) > 0 else {
+            continue
+        }
+        if setAudioDeviceVolumeScalar(devId, scalar: scalar) {
+            return 1
+        }
+    }
+    return 0
+}
+
+@_cdecl("canopy_coreaudio_guard_json")
+public func canopyCoreAudioGuardJson(_ hintCStr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    let hint = hintCStr.map { String(cString: $0).lowercased() } ?? ""
 
     var endpointName: String? = nil
     var sampleRate: Int? = nil
-    var hfpActive = false
+    var volumePercent: Int? = nil
+    var outputInHfpRate = false
+    var inputRunning = false
+    var runningInputDevices = Set<AudioDeviceID>()
 
-    for devId in deviceIds {
-        var nameRef: CFString? = nil
-        var nameSize = UInt32(MemoryLayout<CFString?>.size)
-        var nameAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(devId, &nameAddr, 0, nil, &nameSize, &nameRef) == noErr,
-              let name = nameRef as String? else {
-            continue
-        }
-        let lower = name.lowercased()
-        let matched = !hint.isEmpty && lower.contains(hint)
-        if !matched { continue }
+    if !hint.isEmpty {
+        for devId in listCoreAudioDeviceIds() {
+            guard let name = getAudioDeviceName(devId),
+                  name.lowercased().contains(hint) else {
+                continue
+            }
 
-        var sr: Float64 = 0
-        var srSize = UInt32(MemoryLayout<Float64>.size)
-        var srAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyNominalSampleRate,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectGetPropertyData(devId, &srAddr, 0, nil, &srSize, &sr) == noErr {
-            sampleRate = Int(sr)
-            if sr <= 16000.0 {
-                hfpActive = true
+            let outStreams = getAudioDeviceStreamCount(devId, scope: kAudioObjectPropertyScopeOutput)
+            let inStreams = getAudioDeviceStreamCount(devId, scope: kAudioObjectPropertyScopeInput)
+
+            if outStreams > 0 {
+                endpointName = name
+                var sr: Float64 = 0
+                var srSize = UInt32(MemoryLayout<Float64>.size)
+                var srAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyNominalSampleRate,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectGetPropertyData(devId, &srAddr, 0, nil, &srSize, &sr) == noErr && sr > 0 {
+                    sampleRate = Int(sr)
+                    if sr <= 16000.0 {
+                        outputInHfpRate = true
+                    }
+                }
+                if let vol = getAudioDeviceVolumePercent(devId) {
+                    volumePercent = vol
+                }
+            }
+
+            if inStreams > 0 {
+                var running: UInt32 = 0
+                var runSize = UInt32(MemoryLayout<UInt32>.size)
+                var runAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectGetPropertyData(devId, &runAddr, 0, nil, &runSize, &running) == noErr && running != 0 {
+                    inputRunning = true
+                    runningInputDevices.insert(devId)
+                }
             }
         }
-        endpointName = name
+    }
 
-        var running: UInt32 = 0
-        var runSize = UInt32(MemoryLayout<UInt32>.size)
-        var runAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            mScope: kAudioObjectPropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectGetPropertyData(devId, &runAddr, 0, nil, &runSize, &running) == noErr && running != 0 {
-            hfpActive = true
+    let hfpActive = inputRunning || outputInHfpRate
+    var captureProcs: [[String: Any]] = []
+    if hfpActive {
+        captureProcs = findActiveInputProcesses(matchingInputDevices: runningInputDevices)
+        if captureProcs.isEmpty {
+            captureProcs = [["pid": 0, "processName": "CoreAudio Input Active"]]
         }
     }
 
@@ -460,12 +735,122 @@ public func canopyCoreAudioGuardJson(_ hintCStr: UnsafePointer<CChar>?) -> Unsaf
         "activeProfile": profile,
         "a2dpEndpointName": endpointName ?? NSNull(),
         "a2dpSampleRateHz": sampleRate ?? NSNull(),
-        "hfpActiveCaptureProcesses": hfpActive ? [["pid": 0, "processName": "CoreAudio Input Active"]] : [],
-        "systemVolumePercent": NSNull()
+        "hfpActiveCaptureProcesses": captureProcs,
+        "systemVolumePercent": volumePercent ?? NSNull()
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
           let str = String(data: data, encoding: .utf8) else {
         return nil
     }
     return strdup(str)
+}
+
+private final class BleProximityWatcher: NSObject, CBCentralManagerDelegate {
+    typealias BleCallback = @convention(c) (UnsafeMutableRawPointer?, Int32, Int32, UnsafePointer<UInt8>?, Int) -> Void
+
+    private let queue = DispatchQueue(label: "canopy-ble-proximity")
+    private var central: CBCentralManager?
+    private let callback: BleCallback
+    private let ctx: UnsafeMutableRawPointer?
+    private let lock = NSLock()
+    private var stopped = false
+    private var lastEmitNs: UInt64 = 0
+
+    init(callback: @escaping BleCallback, ctx: UnsafeMutableRawPointer?) {
+        self.callback = callback
+        self.ctx = ctx
+        super.init()
+        self.central = CBCentralManager(
+            delegate: self,
+            queue: queue,
+            options: [CBCentralManagerOptionShowPowerAlertKey: false]
+        )
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        lock.lock()
+        let isStopped = stopped
+        lock.unlock()
+        if isStopped { return }
+
+        if central.state == .poweredOn {
+            callback(ctx, 1, Int32.min, nil, 0)
+            central.scanForPeripherals(
+                withServices: nil,
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+            )
+        } else {
+            callback(ctx, 0, Int32.min, nil, 0)
+        }
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        lock.lock()
+        let isStopped = stopped
+        lock.unlock()
+        if isStopped { return }
+
+        guard let mfr = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
+              mfr.count > 2 else {
+            return
+        }
+        let companyId = UInt16(mfr[0]) | (UInt16(mfr[1]) << 8)
+        guard companyId == 0x012D else { return }
+
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        if now &- lastEmitNs < 1_000_000_000 {
+            lock.unlock()
+            return
+        }
+        lastEmitNs = now
+        lock.unlock()
+
+        let rssiVal = RSSI.intValue
+        guard rssiVal < 127 && rssiVal > -127 else { return }
+
+        let payload = mfr.subdata(in: 2..<mfr.count)
+        payload.withUnsafeBytes { rawBuf in
+            if let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                callback(ctx, 1, Int32(rssiVal), base, payload.count)
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        lock.unlock()
+
+        queue.sync {
+            self.central?.stopScan()
+            self.central?.delegate = nil
+            self.central = nil
+        }
+    }
+}
+
+@_cdecl("canopy_ble_start_watcher")
+public func canopyBleStartWatcher(
+    _ callback: @escaping @convention(c) (UnsafeMutableRawPointer?, Int32, Int32, UnsafePointer<UInt8>?, Int) -> Void,
+    _ ctx: UnsafeMutableRawPointer?
+) -> UnsafeMutableRawPointer? {
+    let watcher = BleProximityWatcher(callback: callback, ctx: ctx)
+    return Unmanaged.passRetained(watcher).toOpaque()
+}
+
+@_cdecl("canopy_ble_stop_watcher")
+public func canopyBleStopWatcher(_ handle: UnsafeMutableRawPointer?) {
+    guard let handle = handle else { return }
+    let watcher = Unmanaged<BleProximityWatcher>.fromOpaque(handle).takeRetainedValue()
+    watcher.stop()
 }

@@ -24,6 +24,10 @@
     -webkit-app-region: drag;
   }
 
+  :root[data-platform='darwin'] .window-titlebar {
+    padding-inline: 82px 16px; /* leave space for native macOS traffic light window controls */
+  }
+
   .titlebar-brand {
     display: inline-flex;
     align-items: center;

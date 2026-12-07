@@ -85,6 +85,11 @@ const INITIAL_PREFS: AppPreferences = {
   launchOnStartup: false,
 };
 
+function isMacPlatform(): boolean {
+  if (headphoneApi.platform) return headphoneApi.platform === 'darwin';
+  return typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
+}
+
 function formatRpcError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   return raw.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '').trim();
@@ -103,6 +108,7 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [syncVersion, setSyncVersion] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [dismissedSnapshotError, setDismissedSnapshotError] = useState<string | null>(null);
   const [politeMsg, setPoliteMsg] = useState('');
   const [assertiveMsg, setAssertiveMsg] = useState('');
   const actionSeqRef = useRef(0);
@@ -112,6 +118,14 @@ export function App() {
 
   const isReady = snapshot.connectionState === 'ready';
   const demoMode = isDemoModeRequested();
+  const isMac = isMacPlatform();
+
+  // Ensure data-platform is set even outside Electron (e.g. Vite browser dev mode)
+  useEffect(() => {
+    if (!document.documentElement.dataset.platform) {
+      document.documentElement.dataset.platform = isMac ? 'darwin' : 'win32';
+    }
+  }, [isMac]);
 
   const applyConfirmedSnapshot = useCallback((next: DeviceSnapshot) => {
     setSnapshot(next);
@@ -414,6 +428,9 @@ export function App() {
   const showHfpBanner =
     snapshot.audioGuard.activeProfile === 'hfp_handsfree' &&
     snapshot.audioGuard.hfpActiveCaptureProcesses.length > 0;
+  const visibleError =
+    errorBanner ||
+    (snapshot.lastError && snapshot.lastError !== dismissedSnapshotError ? snapshot.lastError : null);
 
   return (
     <div className="desktop-shell">
@@ -460,7 +477,7 @@ export function App() {
                   <strong>Hands-Free Mono Active (16 kHz)</strong> — mic held by{' '}
                   <strong>
                     {snapshot.audioGuard.hfpActiveCaptureProcesses
-                      .map((p) => `${p.processName} (PID ${p.pid})`)
+                      .map((p) => (p.pid > 0 ? `${p.processName} (PID ${p.pid})` : p.processName))
                       .join(', ')}
                   </strong>
                 </div>
@@ -481,13 +498,18 @@ export function App() {
           )}
 
           {/* Transient Error Banner */}
-          {(errorBanner || snapshot.lastError) && (
+          {visibleError && (
             <div className="alert-banner" role="alert">
-              <span>{errorBanner || snapshot.lastError}</span>
+              <span>{visibleError}</span>
               <button
                 type="button"
                 className="btn btn-ghost"
-                onClick={() => setErrorBanner(null)}
+                onClick={() => {
+                  setErrorBanner(null);
+                  if (snapshot.lastError) {
+                    setDismissedSnapshotError(snapshot.lastError);
+                  }
+                }}
               >
                 Dismiss
               </button>
@@ -682,7 +704,9 @@ export function App() {
                   void persistPreferences({ ...preferences, minimizeToTrayOnClose: enabled });
                   announce(
                     enabled
-                      ? 'Canopy Audio will stay in the system tray when closed'
+                      ? isMac
+                        ? 'Canopy Audio will stay in the menu bar when closed'
+                        : 'Canopy Audio will stay in the system tray when closed'
                       : 'Closing the window will exit Canopy Audio completely',
                   );
                 }}

@@ -7,6 +7,7 @@ function subscribe(channel, cb) {
 }
 
 const api = {
+  platform: process.platform,
   // Discovery & Session Lifecycle
   listPairedDevices: () => ipcRenderer.invoke('canopy:rpc', 'listPairedDevices'),
   connect: (macAddress) => ipcRenderer.invoke('canopy:rpc', 'connect', { macAddress }),
@@ -94,3 +95,15 @@ const api = {
 };
 
 contextBridge.exposeInMainWorld('canopyAudio', api);
+
+if (document.documentElement) {
+  document.documentElement.dataset.platform = process.platform;
+} else {
+  window.addEventListener(
+    'DOMContentLoaded',
+    () => {
+      document.documentElement.dataset.platform = process.platform;
+    },
+    { once: true },
+  );
+}

@@ -400,6 +400,7 @@ export interface AppPreferences {
 }
 
 export interface HeadphoneControlApi {
+  platform?: string;
   // Discovery & Session Lifecycle
   listPairedDevices(): Promise<PairedHeadphoneCandidate[]>;
   connect(macAddress: string): Promise<DeviceSnapshot>;
