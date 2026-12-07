@@ -1439,8 +1439,17 @@ fn parse_data_dir_arg() -> PathBuf {
     std::env::temp_dir().join("canopy-audio")
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    os_bridge::run_with_platform_main_loop(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build Tokio runtime");
+        rt.block_on(async_main());
+    });
+}
+
+async fn async_main() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(

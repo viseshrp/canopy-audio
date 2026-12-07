@@ -53,6 +53,23 @@ pub fn parse_mac(mac: &str) -> Result<u64, BridgeError> {
     u64::from_str_radix(&clean, 16).map_err(|_| BridgeError::InvalidMac(mac.to_string()))
 }
 
+/// Runs the application's worker closure while keeping the platform's main thread event loop
+/// active when required (on macOS, `IOBluetooth.framework` delivers RFCOMM delegate callbacks
+/// onto the OS main `CFRunLoop`). On other platforms, runs `worker` directly.
+pub fn run_with_platform_main_loop<F>(worker: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(target_os = "macos")]
+    {
+        macos::run_with_main_runloop(worker);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        worker();
+    }
+}
+
 pub fn list_paired_devices() -> Result<Vec<PairedHeadphoneCandidate>, BridgeError> {
     #[cfg(target_os = "windows")]
     {

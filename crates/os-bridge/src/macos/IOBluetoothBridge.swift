@@ -7,16 +7,70 @@ private let mdrUuidBytes: [UInt8] = [
     0xb3, 0x2d, 0xe3, 0x16, 0xf5, 0xe0, 0x69, 0xba
 ]
 
+private let mainLoopLock = NSLock()
+private var mainLoopRunning = false
+private var mainLoopStopRequested = false
+
+private func isMainRunLoopActive() -> Bool {
+    mainLoopLock.lock()
+    let active = mainLoopRunning
+    mainLoopLock.unlock()
+    return active || Thread.isMainThread
+}
+
+@_cdecl("canopy_bt_run_main_runloop")
+public func canopyBtRunMainRunloop() {
+    mainLoopLock.lock()
+    if mainLoopStopRequested {
+        mainLoopStopRequested = false
+        mainLoopLock.unlock()
+        return
+    }
+    mainLoopRunning = true
+    mainLoopLock.unlock()
+
+    let keepAlivePort = Port()
+    RunLoop.main.add(keepAlivePort, forMode: .default)
+    CFRunLoopRun()
+    RunLoop.main.remove(keepAlivePort, forMode: .default)
+
+    mainLoopLock.lock()
+    mainLoopRunning = false
+    mainLoopStopRequested = false
+    mainLoopLock.unlock()
+}
+
+@_cdecl("canopy_bt_stop_main_runloop")
+public func canopyBtStopMainRunloop() {
+    mainLoopLock.lock()
+    mainLoopStopRequested = true
+    let running = mainLoopRunning
+    mainLoopLock.unlock()
+
+    if running {
+        let mainRl = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainRl, CFRunLoopMode.defaultMode.rawValue) {
+            CFRunLoopStop(mainRl)
+        }
+        CFRunLoopWakeUp(mainRl)
+    }
+}
+
 private final class RfcommBridgeSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     let device: IOBluetoothDevice
     var channel: IOBluetoothRFCOMMChannel?
     let onRx: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int) -> Void
     let onClose: @convention(c) (UnsafeMutableRawPointer?) -> Void
     let ctx: UnsafeMutableRawPointer?
-    var runLoop: CFRunLoop?
-    var openOk = false
-    private var closed = false
+
     private let lock = NSLock()
+    private let openSem = DispatchSemaphore(value: 0)
+    private var openSignaled = false
+    private var openOk = false
+    private var openStatus: IOReturn = kIOReturnTimeout
+    private var openAborted = false
+    private var closed = false
+    private var ctxOwnedBySession = false
 
     init(
         device: IOBluetoothDevice,
@@ -31,35 +85,126 @@ private final class RfcommBridgeSession: NSObject, IOBluetoothRFCOMMChannelDeleg
         super.init()
     }
 
-    func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
+    func setPendingChannel(_ ch: IOBluetoothRFCOMMChannel?) {
+        lock.lock()
+        channel = ch
+        lock.unlock()
+    }
+
+    func completeOpen(status: IOReturn) {
+        lock.lock()
+        let aborted = openAborted
+        if !openSignaled {
+            openSignaled = true
+            openStatus = status
+            openOk = (!aborted && status == kIOReturnSuccess)
+            openSem.signal()
+        }
+        let shouldCleanup = aborted || status != kIOReturnSuccess
+        let ch = shouldCleanup ? channel : nil
+        if shouldCleanup {
+            channel = nil
+        }
+        lock.unlock()
+
+        if shouldCleanup, let ch = ch {
+            ch.setDelegate(nil)
+            ch.close()
+        }
+    }
+
+    func waitForOpen(timeoutSeconds: Int) -> (Bool, IOReturn) {
+        if Thread.isMainThread {
+            let deadline = Date(timeIntervalSinceNow: TimeInterval(timeoutSeconds))
+            while openSem.wait(timeout: .now()) != .success && Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+            }
+        } else {
+            _ = openSem.wait(timeout: .now() + .seconds(timeoutSeconds))
+        }
+        lock.lock()
+        let ok = openOk && !closed
+        let st = openStatus
+        if !ok {
+            openAborted = true
+        }
+        let chToClose = !ok ? channel : nil
+        if !ok {
+            channel = nil
+        }
+        lock.unlock()
+
+        if !ok, let ch = chToClose {
+            if Thread.isMainThread {
+                ch.setDelegate(nil)
+                ch.close()
+            } else {
+                let closeSem = DispatchSemaphore(value: 0)
+                DispatchQueue.main.async {
+                    ch.setDelegate(nil)
+                    ch.close()
+                    closeSem.signal()
+                }
+                _ = closeSem.wait(timeout: .now() + .seconds(2))
+            }
+        }
+        return (ok, st)
+    }
+
+    func adoptContextOwnership() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if closed || !openOk || channel == nil {
+            return false
+        }
+        ctxOwnedBySession = true
+        return true
+    }
+
+    @objc func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
+        completeOpen(status: error)
+    }
+
+    @objc func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
         guard dataLength > 0, let ptr = dataPointer else { return }
+        lock.lock()
+        let active = !closed && openOk
+        lock.unlock()
+        if !active { return }
         let bytes = ptr.assumingMemoryBound(to: UInt8.self)
         onRx(ctx, bytes, dataLength)
     }
 
-    func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
+    @objc func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
         finishClose()
     }
 
     func write(bytes: Data) -> Int32 {
         lock.lock()
-        let ch = channel
-        let rl = runLoop
+        let ch = closed ? nil : channel
         lock.unlock()
-        guard let ch = ch, let rl = rl else { return -1 }
+        guard let ch = ch else { return -1 }
 
         var result: IOReturn = kIOReturnError
-        let sem = DispatchSemaphore(value: 0)
-        CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) {
+        let work = {
             bytes.withUnsafeBytes { rawBuf in
                 if let base = rawBuf.baseAddress {
                     result = ch.writeSync(UnsafeMutableRawPointer(mutating: base), length: UInt16(bytes.count))
                 }
             }
-            sem.signal()
         }
-        CFRunLoopWakeUp(rl)
-        _ = sem.wait(timeout: .now() + .seconds(2))
+        if Thread.isMainThread {
+            work()
+        } else {
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                work()
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + .seconds(3)) == .timedOut {
+                return -1
+            }
+        }
         return result == kIOReturnSuccess ? 0 : -1
     }
 
@@ -72,24 +217,31 @@ private final class RfcommBridgeSession: NSObject, IOBluetoothRFCOMMChannelDeleg
         closed = true
         let ch = channel
         channel = nil
-        let rl = runLoop
-        runLoop = nil
+        let shouldNotifyClose = ctxOwnedBySession
+        if !openSignaled {
+            openSignaled = true
+            openOk = false
+            openStatus = kIOReturnAborted
+            openSem.signal()
+        }
         lock.unlock()
 
-        if let rl = rl {
-            CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) {
-                ch?.close()
-                CFRunLoopStop(rl)
-            }
-            CFRunLoopWakeUp(rl)
-        } else {
+        let cleanup = {
+            ch?.setDelegate(nil)
             ch?.close()
+            if shouldNotifyClose {
+                self.onClose(self.ctx)
+            }
         }
-        onClose(ctx)
+        if Thread.isMainThread {
+            cleanup()
+        } else {
+            DispatchQueue.main.async(execute: cleanup)
+        }
     }
 }
 
-private func findMdrChannelId(device: IOBluetoothDevice) -> BluetoothRFCOMMChannelID? {
+private func findMdrChannelId(device: IOBluetoothDevice, allowSdpQuery: Bool = false) -> BluetoothRFCOMMChannelID? {
     let targetUuid = IOBluetoothSDPUUID(bytes: mdrUuidBytes, length: mdrUuidBytes.count)
     if let record = device.getServiceRecord(for: targetUuid) {
         var chId: BluetoothRFCOMMChannelID = 0
@@ -97,7 +249,34 @@ private func findMdrChannelId(device: IOBluetoothDevice) -> BluetoothRFCOMMChann
             return chId
         }
     }
+    if allowSdpQuery {
+        _ = device.performSDPQuery(nil)
+        if let record = device.getServiceRecord(for: targetUuid) {
+            var chId: BluetoothRFCOMMChannelID = 0
+            if record.getRFCOMMChannelID(&chId) == kIOReturnSuccess {
+                return chId
+            }
+        }
+    }
     return nil
+}
+
+private func findPairedDevice(matching mac: String) -> IOBluetoothDevice? {
+    let normalized = mac.replacingOccurrences(of: ":", with: "-").lowercased()
+    if let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] {
+        for dev in paired {
+            if let addr = dev.addressString?.replacingOccurrences(of: ":", with: "-").lowercased(),
+               addr == normalized {
+                return dev
+            }
+        }
+    }
+    return IOBluetoothDevice(addressString: normalized)
+}
+
+private func setOutError(_ outError: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, _ message: String) {
+    guard let outError = outError else { return }
+    outError.pointee = strdup(message)
 }
 
 @_cdecl("canopy_bt_free_string")
@@ -141,36 +320,54 @@ public func canopyBtConnect(
     _ macCStr: UnsafePointer<CChar>?,
     _ onRx: @escaping @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int) -> Void,
     _ onClose: @escaping @convention(c) (UnsafeMutableRawPointer?) -> Void,
-    _ ctx: UnsafeMutableRawPointer?
+    _ ctx: UnsafeMutableRawPointer?,
+    _ outError: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutableRawPointer? {
-    guard let macCStr = macCStr else { return nil }
-    let mac = String(cString: macCStr)
-    guard let device = IOBluetoothDevice(addressString: mac) else { return nil }
-
-    let session = RfcommBridgeSession(device: device, onRx: onRx, onClose: onClose, ctx: ctx)
-    let readySem = DispatchSemaphore(value: 0)
-
-    let thread = Thread {
-        session.runLoop = CFRunLoopGetCurrent()
-        let channelId = findMdrChannelId(device: device) ?? 9
-        var ch: IOBluetoothRFCOMMChannel?
-        let status = device.openRFCOMMChannelSync(&ch, withChannelID: channelId, delegate: session)
-        if status == kIOReturnSuccess, let opened = ch {
-            session.channel = opened
-            session.openOk = true
-            readySem.signal()
-            CFRunLoopRun()
-        } else {
-            readySem.signal()
-        }
-    }
-    thread.name = "canopy-iobluetooth-runloop"
-    thread.start()
-
-    _ = readySem.wait(timeout: .now() + .seconds(8))
-    guard session.openOk else {
+    guard let macCStr = macCStr else {
+        setOutError(outError, "missing Bluetooth MAC address")
         return nil
     }
+    guard isMainRunLoopActive() else {
+        setOutError(outError, "macOS main CFRunLoop is not active")
+        return nil
+    }
+    let mac = String(cString: macCStr)
+    guard let device = findPairedDevice(matching: mac) else {
+        setOutError(outError, "paired IOBluetoothDevice not found for \(mac)")
+        return nil
+    }
+
+    let channelId = findMdrChannelId(device: device, allowSdpQuery: true) ?? 9
+    let session = RfcommBridgeSession(device: device, onRx: onRx, onClose: onClose, ctx: ctx)
+
+    let initiateOpen = {
+        var ch: IOBluetoothRFCOMMChannel?
+        let status = device.openRFCOMMChannelAsync(&ch, withChannelID: channelId, delegate: session)
+        session.setPendingChannel(ch)
+        if status != kIOReturnSuccess {
+            session.completeOpen(status: status)
+        } else if let opened = ch, opened.isOpen() {
+            session.completeOpen(status: kIOReturnSuccess)
+        }
+    }
+
+    if Thread.isMainThread {
+        initiateOpen()
+    } else {
+        DispatchQueue.main.async(execute: initiateOpen)
+    }
+
+    let (ok, status) = session.waitForOpen(timeoutSeconds: 8)
+    guard ok, session.adoptContextOwnership() else {
+        let hexStatus = String(format: "0x%08x", UInt32(bitPattern: status))
+        if status == kIOReturnTimeout {
+            setOutError(outError, "timed out waiting for IOBluetooth RFCOMM channel \(channelId) open")
+        } else {
+            setOutError(outError, "IOBluetooth RFCOMM channel \(channelId) open failed (status=\(hexStatus))")
+        }
+        return nil
+    }
+
     return Unmanaged.passRetained(session).toOpaque()
 }
 
