@@ -11,7 +11,7 @@ A clean-room, native **Windows & macOS** desktop studio control center for Bluet
 ## Highlights
 
 - **Acoustic & Noise Control:** Noise Canceling (ANC Full), Wind Noise Reduction, 20-step Ambient Sound Control with Focus on Voice, DSEE Extreme upscaling with live DSP indicator, Bluetooth Connection Quality priority, and NC Optimizer status & calibration trigger.
-- **Equalizer Studio:** Interactive 6-band frequency curve, 12 hardware presets (`Off`, `Bright`, `Excited`, `Mellow`, `Relaxed`, `Vocal`, `Treble Boost`, `Bass Boost`, `Speech`, `Manual`, `Custom 1`, `Custom 2`), verified 2-step `0xFF` custom band persistence, plus unlimited local EQ profiles with JSON import/export.
+- **Equalizer Studio:** Interactive 6-band frequency curve, 12 hardware presets (`Off`, `Bright`, `Excited`, `Mellow`, `Relaxed`, `Vocal`, `Treble Boost`, `Bass Boost`, `Speech`, `Manual`, `Custom 1`, `Custom 2`), 14 curated custom studio curves (Audiophile, Music Genres, Gaming & Cinema, Voice & Focus) with curve previews, verified 2-step `0xFF` custom band persistence, plus unlimited saved custom profiles with JSON import/export.
 - **System & Smart Listening:** Speak-to-Chat with sensitivity, voice focus, and timeout tuning; CUSTOM button remapping; Touch Panel lock; Wear Detection auto-pause; Auto Power Off; Voice Guidance toggle & read-only language readout; guarded Multipoint toggle, Factory Settings Reset, and Remote Power Off.
 - **Desktop Media & Volume Dock:** Live Windows SMTC track/artist/player sync (with MDR AVRCP fallback), play/pause/skip controls, and smooth serialized WASAPI endpoint volume control.
 - **Advanced Mode (Behind a Clean Toggle):**

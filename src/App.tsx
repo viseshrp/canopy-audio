@@ -635,7 +635,7 @@ export function App() {
             <div id="panel-equalizer" role="tabpanel" aria-labelledby="tab-equalizer" className="panel-stack">
               <div className="stage-header">
                 <h1 className="stage-title">Equalizer Studio</h1>
-                <span className="stage-subtitle">12 hardware presets · 6-band Clear Bass</span>
+                <span className="stage-subtitle">12 hardware presets · 14 curated curves · 6-band Clear Bass</span>
               </div>
               <EqualizerStudio
                 preset={snapshot.eqPreset}
@@ -655,13 +655,20 @@ export function App() {
                     },
                   );
                 }}
-                onApplyCustomBands={(slot, bands) =>
+                onApplyCustomBands={(slot, bands, label) => {
+                  const slotName =
+                    slot === 'custom_1' ? 'Custom 1' : slot === 'custom_2' ? 'Custom 2' : 'Manual';
                   void runAction(
                     () => headphoneApi.setEqCustomBands(slot, bands),
-                    `Custom equalizer applied to ${slot}`,
-                    { text: 'Custom equalizer applied', cue: 'select' },
-                  )
-                }
+                    label
+                      ? `Applied ${label} to ${slotName}`
+                      : `Custom equalizer applied to ${slotName}`,
+                    {
+                      text: label ? `Equalizer ${label}` : 'Custom equalizer applied',
+                      cue: 'select',
+                    },
+                  );
+                }}
                 onSaveLocalProfile={(profile) =>
                   void runAction(async () => {
                     await headphoneApi.saveLocalEqProfile(profile);
